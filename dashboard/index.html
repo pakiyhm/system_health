@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quiet Health Systems — Patient Monitoring</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+    <nav class="navbar navbar-expand sticky-top">
+        <div class="container">
+            <a class="navbar-brand d-flex align-items-center gap-2" href="#" onclick="closeDetailView(); return false;">
+                <div class="brand-icon">
+                    <i class="bi bi-heart-pulse-fill"></i>
+                </div>
+                <div>
+                    <span class="brand-name">Quiet Health</span>
+                    <span class="brand-sub d-none d-sm-block">Systems</span>
+                </div>
+            </a>
+            <div class="d-flex align-items-center gap-3">
+                <span class="connection-badge" id="connectionBadge">
+                    <span class="pulse-dot"></span>
+                    <span class="conn-label">Connecting</span>
+                </span>
+                <button class="btn-theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Toggle theme">
+                    <i class="bi bi-moon-stars-fill theme-icon-dark"></i>
+                    <i class="bi bi-sun-fill theme-icon-light"></i>
+                </button>
+            </div>
+        </div>
+    </nav>
+
+    <div id="alertBar" class="alert-bar" hidden></div>
+
+    <main class="container py-4">
+
+        <section id="dashboard-view" class="view active">
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1">Monitoring Dashboard</h1>
+                    <p class="view-subtitle mb-0">Overview of all connected patient beds</p>
+                </div>
+                <button class="btn btn-primary btn-add-device" onclick="openAddModal()">
+                    <i class="bi bi-plus-lg me-1"></i>Add Device
+                </button>
+            </div>
+
+            <div class="row g-4" id="cardGrid"></div>
+        </section>
+
+        <section id="detail-view" class="view">
+            <nav aria-label="breadcrumb" class="mb-3">
+                <ol class="breadcrumb">
+                    <li class="breadcrumb-item"><a href="#" onclick="closeDetailView(); return false;">Dashboard</a></li>
+                    <li class="breadcrumb-item active" id="detail-breadcrumb">Bed_XX</li>
+                </ol>
+            </nav>
+
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1" id="detail-title">
+                        <i class="bi bi-broadcast me-2"></i>Bed_XX
+                    </h1>
+                    <p class="view-subtitle mb-0">Device configuration &amp; live readings</p>
+                </div>
+                <button class="btn btn-outline-secondary" onclick="closeDetailView()">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </button>
+            </div>
+
+            <div class="row g-4">
+                <div class="col-lg-5">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h2><i class="bi bi-activity me-2"></i>Live Readings</h2>
+                        </div>
+                        <div class="panel-body">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-person-bounding-box live-metric-icon icon-pr"></i>
+                                    <span class="live-metric-label">Presence</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-pr">—</span>
+                                    <span class="live-metric-unit" id="live-pr-note"></span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-heart-pulse live-metric-icon icon-hr"></i>
+                                    <span class="live-metric-label">Heart Rate</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-hr">—</span>
+                                    <span class="live-metric-unit">BPM</span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-thermometer-half live-metric-icon icon-temp"></i>
+                                    <span class="live-metric-label">Temperature (ROI)</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-temp">—</span>
+                                    <span class="live-metric-unit">°C</span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-lungs live-metric-icon icon-br"></i>
+                                    <span class="live-metric-label">Respiration</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-br">—</span>
+                                    <span class="live-metric-unit">RPM</span>
+                                </div>
+                            </div>
+                            <p class="form-text mt-3 mb-0" id="cal-hint">No calibration offset</p>
+                        </div>
+                        <div class="panel-footer">
+                            <button class="btn btn-outline-primary w-100" onclick="calibrateSensor()">
+                                <i class="bi bi-gear-wide-connected me-2"></i>Calibrate Sensor
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="col-lg-7">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h2><i class="bi bi-sliders me-2"></i>Threshold Settings</h2>
+                        </div>
+                        <div class="panel-body">
+                            <form onsubmit="saveSettings(event)">
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-heart-pulse me-1 text-danger"></i>Heart Rate (BPM)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">Minimum</label>
+                                        <input type="number" class="form-control" id="set-hr-min" value="45">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">Maximum</label>
+                                        <input type="number" class="form-control" id="set-hr-max" value="120">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-thermometer-half me-1 text-warning"></i>Temperature (°C)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">Minimum</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-temp-min" value="28.0">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">Maximum</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-temp-max" value="38.5">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-lungs me-1 text-info"></i>Respiration (RPM)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">Minimum</label>
+                                        <input type="number" class="form-control" id="set-br-min" value="8">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">Maximum</label>
+                                        <input type="number" class="form-control" id="set-br-max" value="28">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-person-bounding-box me-1"></i>Presence (radar + heat)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6 col-sm-3">
+                                        <label class="form-label">Radar min</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-radar-min" value="1">
+                                        <div class="form-text">cm</div>
+                                    </div>
+                                    <div class="col-6 col-sm-3">
+                                        <label class="form-label">Heat span</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-heat-span" value="2">
+                                        <div class="form-text">t_max − t_avg °C</div>
+                                    </div>
+                                    <div class="col-6 col-sm-3">
+                                        <label class="form-label">Hot cut</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-hot-cut" value="30">
+                                        <div class="form-text">°C counts as hot</div>
+                                    </div>
+                                    <div class="col-6 col-sm-3">
+                                        <label class="form-label">Hot pixels</label>
+                                        <input type="number" class="form-control" id="set-hot-min" value="20">
+                                        <div class="form-text">min pixels</div>
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-bell me-1 text-primary"></i>Alert Policy
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-sm-4">
+                                        <label class="form-label">Verify Count</label>
+                                        <input type="number" class="form-control" id="set-verify-count" value="5">
+                                        <div class="form-text">Consecutive ticks</div>
+                                    </div>
+                                    <div class="col-sm-4">
+                                        <label class="form-label">Verify Delay</label>
+                                        <input type="number" class="form-control" id="set-verify-sec" value="10">
+                                        <div class="form-text">Seconds</div>
+                                    </div>
+                                    <div class="col-sm-4">
+                                        <label class="form-label">Repeat Interval</label>
+                                        <input type="number" class="form-control" id="set-repeat-sec" value="60">
+                                        <div class="form-text">Seconds</div>
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-chat-dots me-1 text-success"></i>LINE
+                                </h6>
+                                <div class="mb-4">
+                                    <p class="form-text mb-0">
+                                        ลูกหลานรับ Alert ที่ LINE portal บน Cloudflare — แอดเพื่อน good good, ล็อกอิน, กรอกรหัสเครื่องนี้
+                                    </p>
+                                </div>
+
+                                <button type="submit" class="btn btn-primary w-100 btn-save" id="save-btn">
+                                    <i class="bi bi-check-lg me-2"></i>Save Configuration
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <div class="modal fade" id="addDeviceModal" tabindex="-1" aria-labelledby="addDeviceModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="addDeviceModalLabel">
+                        <i class="bi bi-plus-circle me-2"></i>Add New Device
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <form onsubmit="submitAddDevice(event)">
+                    <div class="modal-body">
+                        <div class="mb-3">
+                            <label class="form-label">Device ID <span class="text-danger">*</span></label>
+                            <input type="text" class="form-control" id="add-device-id" placeholder="e.g. bed-03" required>
+                            <div class="form-text">Must match the DEVICE_ID set in the firmware config.h</div>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">Location / Note</label>
+                            <input type="text" class="form-control" id="add-device-note" placeholder="e.g. Ward A, Room 302">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">MQTT Topic Prefix</label>
+                            <input type="text" class="form-control" value="health/" disabled>
+                            <div class="form-text">Auto-generated as health/{device_id}/vitals</div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary">
+                            <i class="bi bi-plus-lg me-1"></i>Add Device
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="calibrateModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">
+                        <i class="bi bi-gear-wide-connected me-2"></i>Calibrate Sensor
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <form onsubmit="submitCalibrate(event)">
+                    <div class="modal-body">
+                        <p class="form-text mb-3">
+                            Point the sensor at a person, read a standard device, then enter that reading.
+                            Offset = standard − ours. Example: ours 100, standard 95 → −5.
+                            Leave a field empty to keep the current offset.
+                        </p>
+                        <div class="row g-3 mb-2">
+                            <div class="col-4"><span class="form-label">Signal</span></div>
+                            <div class="col-4"><span class="form-label">Ours now</span></div>
+                            <div class="col-4"><span class="form-label">Standard</span></div>
+                        </div>
+                        <div class="row g-3 align-items-center mb-2">
+                            <div class="col-4 form-label mb-0">Heart Rate</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-hr" disabled></div>
+                            <div class="col-4"><input type="number" step="1" class="form-control" id="cal-std-hr" placeholder="95"></div>
+                        </div>
+                        <div class="row g-3 align-items-center mb-2">
+                            <div class="col-4 form-label mb-0">Temperature</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-temp" disabled></div>
+                            <div class="col-4"><input type="number" step="0.1" class="form-control" id="cal-std-temp" placeholder="36.5"></div>
+                        </div>
+                        <div class="row g-3 align-items-center">
+                            <div class="col-4 form-label mb-0">Respiration</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-br" disabled></div>
+                            <div class="col-4"><input type="number" step="1" class="form-control" id="cal-std-br" placeholder="16"></div>
+                        </div>
+                        <p class="form-text mt-3 mb-0" id="cal-preview"></p>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline-secondary" onclick="resetCalibration()">Reset offsets</button>
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary">Save offset</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="mqtt.min.js"></script>
+    <script src="broker.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>

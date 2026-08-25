@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="th" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quiet Health — ดูแลเตียง</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/dash/styles.css">
+</head>
+<body>
+
+    <nav class="navbar navbar-expand sticky-top">
+        <div class="container">
+            <a class="navbar-brand d-flex align-items-center gap-2" href="#" onclick="closeDetailView(); return false;">
+                <div class="brand-icon">
+                    <i class="bi bi-heart-pulse-fill"></i>
+                </div>
+                <div>
+                    <span class="brand-name">Quiet Health</span>
+                    <span class="brand-sub d-none d-sm-block">ดูแลเตียง</span>
+                </div>
+            </a>
+            <div class="d-flex align-items-center gap-2 flex-wrap justify-content-end">
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openHelpView()">
+                    <i class="bi bi-question-circle me-1"></i>วิธีใช้
+                </button>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openMessagesView()">
+                    <i class="bi bi-chat-left-text me-1"></i>ข้อความไลน์
+                </button>
+                <span class="connection-badge" id="connectionBadge">
+                    <span class="pulse-dot"></span>
+                    <span class="conn-label">กำลังเชื่อมต่อ</span>
+                </span>
+                <button class="btn-theme-toggle" id="themeToggle" onclick="toggleTheme()" title="สลับโหมดสว่าง/มืด">
+                    <i class="bi bi-moon-stars-fill theme-icon-dark"></i>
+                    <i class="bi bi-sun-fill theme-icon-light"></i>
+                </button>
+                <form method="post" action="/admin/logout" class="m-0">
+                    <button type="submit" class="btn btn-outline-secondary btn-sm">ออกจากระบบ</button>
+                </form>
+            </div>
+        </div>
+    </nav>
+
+    <div id="alertBar" class="alert-bar" hidden></div>
+
+    <main class="container py-4">
+
+        <section id="dashboard-view" class="view active">
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1">จอดูแลเตียง</h1>
+                    <p class="view-subtitle mb-0">เสียบปลั๊กเครื่องก่อน แล้วกดเพิ่มเมื่อเห็นรหัสด้านล่าง</p>
+                </div>
+                <button class="btn btn-primary btn-add-device" onclick="openAddModal()">
+                    <i class="bi bi-plus-lg me-1"></i>เพิ่มเครื่อง
+                </button>
+            </div>
+
+            <div id="emptyDash" class="unreg-box mb-4">
+                <h2 class="h6 mb-2">ยังไม่มีเครื่องในจอ</h2>
+                <p class="form-text mb-0">เสียบปลั๊ก รอสักครู่ ถ้ามีรหัสโผล่ด้านล่างให้กดเพิ่มเข้าระบบ อ่าน <a href="#" onclick="openHelpView(); return false;">วิธีใช้</a> ได้ทุกเมื่อ</p>
+            </div>
+
+            <div id="unregisteredBox" class="unreg-box mb-4" hidden>
+                <h2 class="h6 mb-2">พบเครื่องใหม่ ยังไม่ได้อยู่ในจอ</h2>
+                <p class="form-text mb-3">กดเพิ่มเฉพาะเครื่องที่ติดไฟแล้ว คนที่บ้านผูกไลน์ได้หลังเพิ่มเครื่องนี้</p>
+                <div id="unregisteredList"></div>
+            </div>
+
+            <div class="row g-4" id="cardGrid"></div>
+        </section>
+
+        <section id="help-view" class="view">
+            <nav aria-label="breadcrumb" class="mb-3">
+                <ol class="breadcrumb">
+                    <li class="breadcrumb-item"><a href="#" onclick="closeDetailView(); return false;">จอหลัก</a></li>
+                    <li class="breadcrumb-item active">วิธีใช้</li>
+                </ol>
+            </nav>
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1">วิธีใช้</h1>
+                    <p class="view-subtitle mb-0">อ่านตามลำดับได้เลย ไม่ต้องมีความรู้คอมพิวเตอร์</p>
+                </div>
+                <button class="btn btn-outline-secondary" onclick="closeDetailView()">
+                    <i class="bi bi-arrow-left me-1"></i>กลับ
+                </button>
+            </div>
+            <div class="panel">
+                <div class="panel-body help-doc">
+                    <p class="help-warn">ระบบนี้ช่วยเฝ้าเตียงและส่งไลน์เมื่อค่าผิดปกติ <strong>ไม่ใช่เครื่องมือแพทย์</strong> ไม่ใช้แทนการเรียกหมอหรือฉุกเฉิน</p>
+
+                    <h2>1. วางเครื่อง</h2>
+                    <ol>
+                        <li>วางเครื่องให้ด้านเซ็นเซอร์หันเข้าหาคนบนเตียง ไม่คว่ำลงโต๊ะ</li>
+                        <li>เสียบปลั๊ก รอไฟติด ประมาณ 1 นาที</li>
+                        <li>รหัสเครื่องติดบนตัวเครื่อง เช่น <code>bed-01</code> จำรหัสนี้ไว้</li>
+                    </ol>
+
+                    <h2>2. คนที่บ้าน — รับข้อความไลน์</h2>
+                    <ol>
+                        <li>แอดเพื่อนไลน์ <strong>good good</strong></li>
+                        <li>เปิดลิงก์ผูกเครื่อง หรือกดเมนูในไลน์</li>
+                        <li>เข้าสู่ระบบด้วยไลน์ แล้วกรอกรหัสเครื่อง เช่น <code>bed-01</code></li>
+                        <li>เสร็จแล้วปิดหน้าได้ รอข้อความในไลน์ ไม่ต้องเปิดจอค้าง</li>
+                    </ol>
+                    <p>ถ้าขึ้นว่ายังไม่พบรหัส ให้คนดูจอนี้กดเพิ่มเครื่องก่อน แล้วให้คนที่บ้านลองกรอกใหม่</p>
+
+                    <h2>3. คนดูจอนี้</h2>
+                    <ol>
+                        <li>เปิดหน้านี้ ใส่รหัสผ่านที่ได้รับ</li>
+                        <li>ถ้ามีแถบ «พบเครื่องใหม่» ให้กด <strong>เพิ่มเข้าระบบ</strong></li>
+                        <li>กดการ์ดเตียงเพื่อดูค่าตอนนี้ ตั้งเกณฑ์ และดูรายชื่อคนที่รับไลน์</li>
+                    </ol>
+
+                    <h2>ความหมายบนการ์ด</h2>
+                    <ul>
+                        <li><strong>ปกติ</strong> — มีคนบนเตียง ค่าอยู่ในเกณฑ์</li>
+                        <li><strong>ว่าง</strong> — ไม่เจอคนบนเตียง ไม่ส่งไลน์แจ้งเตือน</li>
+                        <li><strong>กำลังตรวจ</strong> — ค่าผิด แต่ยังไม่ครบเวลาก่อนส่งไลน์</li>
+                        <li><strong>แจ้งเตือน</strong> — ส่งไลน์แล้ว ค่ายังผิด</li>
+                        <li><strong>ร้อนเกิน</strong> — ค่าความร้อนหลุดเกณฑ์</li>
+                        <li><strong>ไม่มีสัญญาณ</strong> — เครื่องดับ เน็ตหลุด หรือวางไกลเกินไป</li>
+                    </ul>
+                    <p>ป้าย «เชื่อมต่อแล้ว» มุมบน คือจอนี้คุยกับระบบได้ ไม่ได้แปลว่าเครื่องที่เตียงออนไลน์</p>
+
+                    <h2>ข้อความไลน์ที่อาจได้รับ</h2>
+                    <ul>
+                        <li>เครื่องเชื่อมต่อแล้ว</li>
+                        <li>แจ้งเตือน — ค่าผิดเกณฑ์</li>
+                        <li>ยังพบผิดปกติ — ย้ำซ้ำถ้าค่ายังผิด</li>
+                        <li>กลับสู่ปกติแล้ว</li>
+                    </ul>
+                    <p>แก้ข้อความได้ที่ปุ่ม «ข้อความไลน์» ใช้ชุดเดียวกันทุกเตียง</p>
+
+                    <h2>ถ้ามีปัญหา</h2>
+                    <ul>
+                        <li>จอว่าง ไม่มีเครื่อง — เช็กปลั๊ก รอ 1 นาที รีเฟรชหน้า</li>
+                        <li>การ์ดขึ้นไม่มีสัญญาณ — เช็กปลั๊ก ไวไฟบ้าน อย่าบังเซ็นเซอร์</li>
+                        <li>ไม่มีไลน์ — ดูในหน้าเตียงว่ามีชื่อคนรับหรือยัง ถ้ายังไม่มีให้คนที่บ้านผูกเครื่องใหม่</li>
+                        <li>ค่าแปลก เพราะวางคว่ำ — หงายเครื่องเข้าหาคนบนเตียง</li>
+                    </ul>
+                </div>
+            </div>
+        </section>
+
+        <section id="messages-view" class="view">
+            <nav aria-label="breadcrumb" class="mb-3">
+                <ol class="breadcrumb">
+                    <li class="breadcrumb-item"><a href="#" onclick="closeDetailView(); return false;">จอหลัก</a></li>
+                    <li class="breadcrumb-item active">ข้อความไลน์</li>
+                </ol>
+            </nav>
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1">ข้อความไลน์</h1>
+                    <p class="view-subtitle mb-0">ใช้ชุดเดียวกันทุกเตียง บันทึกแล้วรอบถัดไปใช้เลย ไม่ต้องไปที่เครื่อง</p>
+                </div>
+                <button class="btn btn-outline-secondary" onclick="closeDetailView()">
+                    <i class="bi bi-arrow-left me-1"></i>กลับ
+                </button>
+            </div>
+            <div class="panel">
+                <div class="panel-body">
+                    <div class="tpl-tips mb-4">
+                        <h3 class="h6 mb-2"><i class="bi bi-lightbulb me-1"></i>คำใบ้ — ตัวแปรในข้อความ</h3>
+                        <p class="form-text mb-3">พิมพ์ในวงเล็บปีกกาตามนี้ ถ้าตอนนั้นไม่มีค่า ช่องนั้นจะว่าง</p>
+                        <div class="tpl-tips-grid">
+                            <div>
+                                <strong>ทั่วไป</strong>
+                                <dl>
+                                    <dt><code>{device_id}</code></dt>
+                                    <dd>รหัสเครื่อง เช่น bed-01</dd>
+                                    <dt><code>{time}</code></dt>
+                                    <dd>วันเวลาไทยตอนส่งข้อความ</dd>
+                                    <dt><code>{mqtt_line}</code></dt>
+                                    <dd>บรรทัด WiFi + MQTT สำเร็จรูป</dd>
+                                    <dt><code>{wifi_rssi}</code></dt>
+                                    <dd>ค่า WiFi เป็นตัวเลข เช่น -52</dd>
+                                </dl>
+                            </div>
+                            <div>
+                                <strong>บรรทัดสำเร็จรูป</strong>
+                                <dl>
+                                    <dt><code>{hr_line}</code></dt>
+                                    <dd>หัวใจพร้อม ปกติ / ต่ำ / สูง</dd>
+                                    <dt><code>{br_line}</code></dt>
+                                    <dd>การหายใจพร้อมสถานะ</dd>
+                                    <dt><code>{temp_line}</code></dt>
+                                    <dd>ค่า thermal พร้อมสถานะ</dd>
+                                    <dt><code>{repeat_vitals}</code></dt>
+                                    <dd>HR BR T คนละบรรทัด (Re-alert)</dd>
+                                    <dt><code>{vitals_row}</code></dt>
+                                    <dd>HR | BR | T ในบรรทัดเดียว (Recover)</dd>
+                                    <dt><code>{streak_line}</code></dt>
+                                    <dd>บรรทัด “ตรวจพบต่อเนื่อง n ครั้ง …”</dd>
+                                    <dt><code>{elapsed_line}</code></dt>
+                                    <dd>บรรทัด “ต่อเนื่อง …” (Re-alert)</dd>
+                                    <dt><code>{duration_line}</code></dt>
+                                    <dd>บรรทัดสรุปตอนกลับสู่ปกติ</dd>
+                                    <dt><code>{repeat_n}</code></dt>
+                                    <dd>ข้อความ “ (ครั้งที่ 2)” ของ Re-alert</dd>
+                                </dl>
+                            </div>
+                            <div>
+                                <strong>ตัวเลขดิบ</strong>
+                                <dl>
+                                    <dt><code>{hr}</code> <code>{br}</code> <code>{temp}</code></dt>
+                                    <dd>หัวใจ / หายใจ / thermal เป็นตัวเลข</dd>
+                                    <dt><code>{hr_min}</code> <code>{hr_max}</code></dt>
+                                    <dd>เกณฑ์หัวใจที่ตั้งไว้</dd>
+                                    <dt><code>{br_min}</code> <code>{br_max}</code></dt>
+                                    <dd>เกณฑ์การหายใจ</dd>
+                                    <dt><code>{temp_min}</code> <code>{temp_max}</code></dt>
+                                    <dd>เกณฑ์ thermal</dd>
+                                    <dt><code>{count}</code></dt>
+                                    <dd>นับครั้งที่เข้าเกณฑ์</dd>
+                                    <dt><code>{elapsed}</code></dt>
+                                    <dd>ระยะเวลาผิดปกติ เช่น 12 วินาที</dd>
+                                    <dt><code>{line_n}</code></dt>
+                                    <dd>เลขครั้ง Re-alert อย่างเดียว</dd>
+                                    <dt><code>{hr_short}</code> <code>{br_short}</code> <code>{temp_short}</code></dt>
+                                    <dd>ค่าสั้นทีละสัญญาณ ถ้าจะประกอบเอง</dd>
+                                </dl>
+                            </div>
+                        </div>
+                    </div>
+                    <form onsubmit="saveLineTemplates(event)">
+                        <div class="mb-3">
+                            <label class="form-label" for="tpl-online">เครื่องเชื่อมต่อแล้ว</label>
+                            <div class="form-text mb-1">เหมาะกับ <code>{device_id}</code> <code>{time}</code> <code>{mqtt_line}</code></div>
+                            <textarea class="form-control tpl-box" id="tpl-online" rows="4" spellcheck="false"></textarea>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="tpl-enter">แจ้งเตือน</label>
+                            <div class="form-text mb-1">เหมาะกับ <code>{hr_line}</code> <code>{br_line}</code> <code>{temp_line}</code> <code>{streak_line}</code></div>
+                            <textarea class="form-control tpl-box" id="tpl-enter" rows="8" spellcheck="false"></textarea>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="tpl-repeat">ย้ำเมื่อยังผิด</label>
+                            <div class="form-text mb-1">เหมาะกับ <code>{repeat_n}</code> <code>{repeat_vitals}</code> <code>{elapsed_line}</code></div>
+                            <textarea class="form-control tpl-box" id="tpl-repeat" rows="6" spellcheck="false"></textarea>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="tpl-recover">กลับสู่ปกติ</label>
+                            <div class="form-text mb-1">เหมาะกับ <code>{vitals_row}</code> <code>{duration_line}</code></div>
+                            <textarea class="form-control tpl-box" id="tpl-recover" rows="5" spellcheck="false"></textarea>
+                        </div>
+                        <p class="form-text" id="tpl-status"></p>
+                        <div class="d-flex gap-2">
+                            <button type="submit" class="btn btn-primary" id="tpl-save-btn">
+                                <i class="bi bi-check-lg me-2"></i>บันทึกข้อความ
+                            </button>
+                            <button type="button" class="btn btn-outline-secondary" onclick="resetLineTemplates()">
+                                คืนค่าเดิม
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </section>
+
+        <section id="detail-view" class="view">
+            <nav aria-label="breadcrumb" class="mb-3">
+                <ol class="breadcrumb">
+                    <li class="breadcrumb-item"><a href="#" onclick="closeDetailView(); return false;">จอหลัก</a></li>
+                    <li class="breadcrumb-item active" id="detail-breadcrumb">เตียง 01</li>
+                </ol>
+            </nav>
+
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <div>
+                    <h1 class="view-title mb-1" id="detail-title">
+                        <i class="bi bi-broadcast me-2"></i>เตียง 01
+                    </h1>
+                    <p class="view-subtitle mb-0">ค่าตอนนี้ และการตั้งเกณฑ์แจ้งไลน์</p>
+                </div>
+                <button class="btn btn-outline-secondary" onclick="closeDetailView()">
+                    <i class="bi bi-arrow-left me-1"></i>กลับ
+                </button>
+            </div>
+
+            <div class="row g-4">
+                <div class="col-lg-5">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h2><i class="bi bi-activity me-2"></i>ค่าตอนนี้</h2>
+                        </div>
+                        <div class="panel-body">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-person-bounding-box live-metric-icon icon-pr"></i>
+                                    <span class="live-metric-label">มีคนบนเตียง</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-pr">—</span>
+                                    <span class="live-metric-unit" id="live-pr-note"></span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-heart-pulse live-metric-icon icon-hr"></i>
+                                    <span class="live-metric-label">หัวใจ</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-hr">—</span>
+                                    <span class="live-metric-unit">BPM</span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-thermometer-half live-metric-icon icon-temp"></i>
+                                    <span class="live-metric-label">ค่าความร้อน</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-temp">—</span>
+                                    <span class="live-metric-unit">°C</span>
+                                </div>
+                            </div>
+                            <hr class="divider">
+                            <div class="live-metric">
+                                <div class="live-metric-top">
+                                    <i class="bi bi-lungs live-metric-icon icon-br"></i>
+                                    <span class="live-metric-label">การหายใจ</span>
+                                </div>
+                                <div class="live-metric-bottom">
+                                    <span class="live-metric-value" id="live-br">—</span>
+                                    <span class="live-metric-unit">ครั้ง/นาที</span>
+                                </div>
+                            </div>
+                            <p class="form-text mt-3 mb-0" id="cal-hint">No calibration offset</p>
+                        </div>
+                        <div class="panel-footer">
+                            <button class="btn btn-outline-primary w-100" onclick="calibrateSensor()">
+                                <i class="bi bi-gear-wide-connected me-2"></i>ปรับเทียบค่า
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="panel mt-4">
+                        <div class="panel-header">
+                            <h2><i class="bi bi-chat-dots me-2"></i>คนที่รับไลน์</h2>
+                        </div>
+                        <div class="panel-body">
+                            <div id="detail-people"></div>
+                            <p class="form-text mb-0 mt-3">
+                                แอดเพื่อน <strong>good good</strong> แล้วเปิด
+                                <a href="/" target="_blank">หน้าผูกเครื่อง</a>
+                                กรอกรหัสเตียงนี้ เช่น bed-01
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="col-lg-7">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h2><i class="bi bi-sliders me-2"></i>เกณฑ์แจ้งไลน์</h2>
+                        </div>
+                        <div class="panel-body">
+                            <form onsubmit="saveSettings(event)">
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-heart-pulse me-1 text-danger"></i>หัวใจ (ครั้ง/นาที)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">ต่ำสุด</label>
+                                        <input type="number" class="form-control" id="set-hr-min" value="45">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">สูงสุด</label>
+                                        <input type="number" class="form-control" id="set-hr-max" value="120">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-thermometer-half me-1 text-warning"></i>ค่าความร้อน (°C)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">ต่ำสุด</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-temp-min" value="28.0">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">สูงสุด</label>
+                                        <input type="number" step="0.1" class="form-control" id="set-temp-max" value="38.5">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-lungs me-1 text-info"></i>การหายใจ (ครั้ง/นาที)
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-6">
+                                        <label class="form-label">ต่ำสุด</label>
+                                        <input type="number" class="form-control" id="set-br-min" value="8">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">สูงสุด</label>
+                                        <input type="number" class="form-control" id="set-br-max" value="28">
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-bell me-1 text-primary"></i>ก่อนส่งไลน์
+                                </h6>
+                                <div class="row g-3 mb-4">
+                                    <div class="col-sm-4">
+                                        <label class="form-label">ต้องผิดกี่ครั้ง</label>
+                                        <input type="number" class="form-control" id="set-verify-count" value="5">
+                                        <div class="form-text">ครั้งติดกัน</div>
+                                    </div>
+                                    <div class="col-sm-4">
+                                        <label class="form-label">ต้องผิดนานแค่ไหน</label>
+                                        <input type="number" class="form-control" id="set-verify-sec" value="10">
+                                        <div class="form-text">วินาที</div>
+                                    </div>
+                                    <div class="col-sm-4">
+                                        <label class="form-label">ย้ำไลน์ทุก</label>
+                                        <input type="number" class="form-control" id="set-repeat-sec" value="60">
+                                        <div class="form-text">วินาที</div>
+                                    </div>
+                                </div>
+
+                                <details class="advanced-box mb-4">
+                                    <summary class="config-section-title mb-0">
+                                        <i class="bi bi-person-bounding-box me-1"></i>ขั้นสูง — จับว่ามีคนบนเตียง
+                                    </summary>
+                                    <div class="row g-3 mt-2">
+                                        <div class="col-6 col-sm-3">
+                                            <label class="form-label">ระยะใกล้สุด</label>
+                                            <input type="number" step="0.1" class="form-control" id="set-radar-min" value="1">
+                                            <div class="form-text">เซนติเมตร</div>
+                                        </div>
+                                        <div class="col-6 col-sm-3">
+                                            <label class="form-label">ความไวความร้อน</label>
+                                            <input type="number" step="0.1" class="form-control" id="set-heat-span" value="2">
+                                            <div class="form-text">ต่างจากค่าเฉลี่ย °C</div>
+                                        </div>
+                                        <div class="col-6 col-sm-3">
+                                            <label class="form-label">นับว่าเป็นจุดร้อน</label>
+                                            <input type="number" step="0.1" class="form-control" id="set-hot-cut" value="30">
+                                            <div class="form-text">°C</div>
+                                        </div>
+                                        <div class="col-6 col-sm-3">
+                                            <label class="form-label">จุดร้อนขั้นต่ำ</label>
+                                            <input type="number" class="form-control" id="set-hot-min" value="20">
+                                            <div class="form-text">จำนวนจุด</div>
+                                        </div>
+                                    </div>
+                                </details>
+
+                                <button type="submit" class="btn btn-primary w-100 btn-save" id="save-btn">
+                                    <i class="bi bi-check-lg me-2"></i>บันทึกเกณฑ์
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel mt-4">
+                <div class="panel-header">
+                    <h2><i class="bi bi-journal-text me-2"></i>บันทึกเหตุการณ์</h2>
+                </div>
+                <div class="panel-body">
+                    <p class="form-text mb-3">เห็นเฉพาะตอนเปิดจอนี้ — เครื่องติด/ดับ และแจ้งเตือน พร้อมเวลาและชื่อคนที่ผูกไลน์</p>
+                    <div id="event-log-list" class="event-log-list"></div>
+                    <p class="form-text mt-0 mb-0" id="event-log-empty">ยังไม่มีเหตุการณ์ตั้งแต่เปิดจอนี้</p>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <div class="modal fade" id="addDeviceModal" tabindex="-1" aria-labelledby="addDeviceModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="addDeviceModalLabel">
+                        <i class="bi bi-plus-circle me-2"></i>เพิ่มเครื่อง
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <form onsubmit="submitAddDevice(event)">
+                    <div class="modal-body">
+                        <div class="mb-3">
+                            <label class="form-label">รหัสเครื่อง <span class="text-danger">*</span></label>
+                            <input type="text" class="form-control" id="add-device-id" placeholder="เช่น bed-01" required>
+                            <div class="form-text">ใช้รหัสที่ติดบนเครื่อง และต้องเห็นในแถบเครื่องใหม่ด้านบนจอหลักก่อน</div>
+                            <p class="text-danger small mt-2 mb-0" id="add-device-error" hidden></p>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">ตำแหน่ง / หมายเหตุ</label>
+                            <input type="text" class="form-control" id="add-device-note" placeholder="เช่น ห้องนอนชั้น 2">
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">ยกเลิก</button>
+                        <button type="submit" class="btn btn-primary">
+                            <i class="bi bi-plus-lg me-1"></i>เพิ่มเครื่อง
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="calibrateModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">
+                        <i class="bi bi-gear-wide-connected me-2"></i>ปรับเทียบค่า
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <form onsubmit="submitCalibrate(event)">
+                    <div class="modal-body">
+                        <p class="form-text mb-3">
+                            หันเครื่องเข้าหาคน แล้วอ่านค่าจากเครื่องมาตรฐานที่เชื่อถือได้ ใส่ตัวเลขนั้นลงช่องขวา
+                            ค่าชดเชย = ค่ามาตรฐาน − ค่าของเรา เช่น ของเรา 100 ของจริง 95 จะได้ −5
+                            ช่องว่าง = ไม่เปลี่ยน
+                        </p>
+                        <div class="row g-3 mb-2">
+                            <div class="col-4"><span class="form-label">สัญญาณ</span></div>
+                            <div class="col-4"><span class="form-label">ของเราตอนนี้</span></div>
+                            <div class="col-4"><span class="form-label">ค่ามาตรฐาน</span></div>
+                        </div>
+                        <div class="row g-3 align-items-center mb-2">
+                            <div class="col-4 form-label mb-0">หัวใจ</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-hr" disabled></div>
+                            <div class="col-4"><input type="number" step="1" class="form-control" id="cal-std-hr" placeholder="95"></div>
+                        </div>
+                        <div class="row g-3 align-items-center mb-2">
+                            <div class="col-4 form-label mb-0">ความร้อน</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-temp" disabled></div>
+                            <div class="col-4"><input type="number" step="0.1" class="form-control" id="cal-std-temp" placeholder="36.5"></div>
+                        </div>
+                        <div class="row g-3 align-items-center">
+                            <div class="col-4 form-label mb-0">การหายใจ</div>
+                            <div class="col-4"><input class="form-control" id="cal-ours-br" disabled></div>
+                            <div class="col-4"><input type="number" step="1" class="form-control" id="cal-std-br" placeholder="16"></div>
+                        </div>
+                        <p class="form-text mt-3 mb-0" id="cal-preview"></p>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline-secondary" onclick="resetCalibration()">ล้างค่าชดเชย</button>
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">ยกเลิก</button>
+                        <button type="submit" class="btn btn-primary">บันทึก</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="/dash/mqtt.min.js"></script>
+    <script src="/dash/app.js"></script>
+</body>
+</html>

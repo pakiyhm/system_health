@@ -1,0 +1,7 @@
+.env
+firmware/xiao_c6_radar/config.h
+dashboard/broker.js
+cloudflare/.dev.vars
+cloudflare/.wrangler
+node_modules
+.DS_Store
