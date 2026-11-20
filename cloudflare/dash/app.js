@@ -88,35 +88,86 @@ function pushEvent(id, text) {
   }
 }
 
-function renderEventLog() {
+let currentBedLogs = [];
+
+async function fetchBedLogs(id) {
+  if (!id) return;
+  try {
+    const res = await fetch("/admin/api/bed/logs?bed_id=" + encodeURIComponent(id));
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ok && Array.isArray(data.logs)) {
+      currentBedLogs = data.logs;
+      renderBedLogs();
+    }
+  } catch (err) {
+    console.error("fetchBedLogs error:", err);
+  }
+}
+
+function renderBedLogs() {
   const box = document.getElementById("event-log-list");
   const empty = document.getElementById("event-log-empty");
-  if (!box) {
-    return;
-  }
-  const list = (selectedId && eventLogs.get(selectedId)) || [];
-  if (!list.length) {
+  if (!box) return;
+
+  if (!currentBedLogs || !currentBedLogs.length) {
     box.innerHTML = "";
-    if (empty) {
-      empty.hidden = false;
-    }
+    if (empty) empty.hidden = false;
     return;
   }
-  if (empty) {
-    empty.hidden = true;
-  }
-  box.innerHTML = list
-    .map((ev) => {
-      const names = (ev.names || [])
-        .map((n) => `<div class="event-who">${escapeText(n)}</div>`)
-        .join("");
-      return `<div class="event-item">
-        <div class="event-time">${escapeText(thaiTime(ev.at))}</div>
-        <div class="event-msg">${escapeText(ev.text)}</div>
-        ${names || `<div class="event-who">ยังไม่มีคนรับไลน์</div>`}
+  if (empty) empty.hidden = true;
+
+  box.innerHTML = currentBedLogs.map((item) => {
+    const timeStr = thaiTime(item.at);
+    const names = (item.names || []).map((n) => `<span class="badge bg-light text-dark border me-1">${escapeText(n)}</span>`).join("");
+
+    if (item.type === "alert_event") {
+      const isOngoing = item.status === "alerting";
+      const cls = isOngoing ? "event-item event-alert" : "event-item event-resolved";
+      const badge = isOngoing
+        ? `<span class="badge bg-danger me-2">🚨 กำลังแจ้งเตือน (ยังไม่ Resolved)</span>`
+        : `<span class="badge bg-success me-2">✅ ฟื้นตัวแล้ว (Resolved)</span>`;
+      const detail = isOngoing
+        ? `<strong>หลุดเกณฑ์:</strong> ${escapeText(item.reasons || "สัญญาณชีพผิดปกติ")} | ค่าสูงสุด: ❤️ ${item.peak_hr != null ? item.peak_hr + " BPM" : "—"}, 🫁 ${item.peak_br != null ? item.peak_br : "—"}, 🌡️ ${item.peak_temp != null ? item.peak_temp + "°C" : "—"}`
+        : `ฟื้นตัวกลับสู่ปกติเมื่อ ${escapeText(thaiTime(item.resolved_at))}`;
+
+      return `<div class="${cls}">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <div>${badge}<span class="event-time">${escapeText(timeStr)}</span></div>
+          <div class="small">${names || '<span class="text-muted">ไม่มีผู้รับไลน์</span>'}</div>
+        </div>
+        <div class="event-msg">${detail}</div>
       </div>`;
-    })
-    .join("");
+    }
+
+    // minute_vitals
+    const isAlert = item.status === "alerting";
+    const cls = isAlert ? "event-item event-alert" : "event-item event-minute";
+    const badge = isAlert
+      ? `<span class="badge bg-danger me-2">🚨 บันทึก 1 นาที (ผิดปกติ)</span>`
+      : `<span class="badge bg-secondary me-2">🟢 บันทึก 1 นาที</span>`;
+
+    const vitalsStr = `❤️ ${item.hr != null ? Math.round(item.hr) + " BPM" : "—"} | 🫁 ${item.br != null ? Math.round(item.br) + " ครั้ง/น." : "—"} | 🌡️ ${item.temp != null ? item.temp.toFixed(1) + "°C" : "—"} | ${item.presence ? "🛌 มีคนนอน" : "🛏️ เตียงว่าง"}`;
+    const extra = isAlert
+      ? `<div class="text-danger small mt-1 fw-bold">⚠️ ค่าหลุดเกณฑ์ต่อเนื่อง (สถานะสีแดงจนกว่าจะ Resolved)</div>`
+      : "";
+
+    return `<div class="${cls}">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <div>${badge}<span class="event-time">${escapeText(timeStr)}</span></div>
+        <div class="small">${names}</div>
+      </div>
+      <div class="event-msg">${vitalsStr}${extra}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderEventLog() {
+  if (selectedId) {
+    fetchBedLogs(selectedId);
+  } else {
+    renderBedLogs();
+  }
 }
 
 function displayName(id) {
@@ -1335,5 +1386,10 @@ document.addEventListener("DOMContentLoaded", () => {
       paintCard(id);
     }
   }, 1000);
+  setInterval(() => {
+    if (selectedId) {
+      fetchBedLogs(selectedId);
+    }
+  }, 15000);
   setInterval(flushVitalsAggregates, 60000);
 });

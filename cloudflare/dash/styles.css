@@ -645,6 +645,32 @@ body {
     border-bottom: 1px solid var(--border);
 }
 
+.event-item.event-alert {
+    background: #fef2f2;
+    border-left: 4px solid #ef4444;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 8px;
+    color: #991b1b;
+}
+
+.event-item.event-resolved {
+    background: #f0fdf4;
+    border-left: 4px solid #10b981;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 8px;
+    color: #166534;
+}
+
+.event-item.event-minute {
+    background: #f8fafc;
+    border-left: 4px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 6px;
+}
+
 .event-item:last-child {
     border-bottom: 0;
 }

@@ -62,6 +62,9 @@ export default {
       if (request.method === "POST" && url.pathname === "/admin/api/bed/config") {
         return handleSaveBedConfig(request, env);
       }
+      if (request.method === "GET" && url.pathname === "/admin/api/bed/logs") {
+        return handleGetBedLogs(request, env, url);
+      }
       if (request.method === "POST" && url.pathname === "/admin/api/vitals/aggregate") {
         return handlePostVitalsAggregate(request, env);
       }
@@ -562,6 +565,110 @@ async function handlePostVitalsAggregate(request, env) {
     )
     .run();
   return json({ ok: true });
+}
+
+async function handleGetBedLogs(request, env, url) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const bedId = normalizeBed(url.searchParams.get("bed_id"));
+  if (!bedId) {
+    return json({ error: "missing bed_id" }, 400);
+  }
+
+  // 1. Fetch recent alerts from alert_events
+  const alertsRes = await env.DB.prepare(
+    `SELECT id, started_at, resolved_at, trigger_reason, peak_hr, peak_br, peak_temp, line_sent, snapshot_data
+     FROM alert_events
+     WHERE bed_id = ?
+     ORDER BY started_at DESC
+     LIMIT 50`
+  ).bind(bedId).all();
+  const alerts = alertsRes.results || [];
+
+  // 2. Fetch recent 1-minute vitals from vitals_history
+  const vitalsRes = await env.DB.prepare(
+    `SELECT id, recorded_at, hr_avg, hr_min, hr_max, br_avg, temp_avg, presence_ratio, is_alert
+     FROM vitals_history
+     WHERE bed_id = ?
+     ORDER BY recorded_at DESC
+     LIMIT 80`
+  ).bind(bedId).all();
+  const history = vitalsRes.results || [];
+
+  // 3. Targets (LINE followers)
+  const targets = await targetsForBed(env, bedId);
+  const targetNames = targets.map((t) => t.nickname || t.user_id);
+
+  // 4. Threshold config for this bed
+  const cfg = await getBedConfig(env, bedId);
+
+  // 5. Build combined chronological log items
+  const items = [];
+
+  // Add Alert events
+  for (const a of alerts) {
+    items.push({
+      type: "alert_event",
+      at: new Date(a.started_at).getTime(),
+      time_iso: a.started_at,
+      status: a.resolved_at ? "resolved" : "alerting",
+      resolved_at: a.resolved_at,
+      reasons: a.trigger_reason,
+      peak_hr: a.peak_hr,
+      peak_br: a.peak_br,
+      peak_temp: a.peak_temp,
+      line_sent: a.line_sent,
+      names: targetNames,
+    });
+  }
+
+  // Add Minute-by-minute Vitals records
+  for (const v of history) {
+    const vTime = new Date(v.recorded_at).getTime();
+
+    // Check if this minute fell inside an active alert window
+    let inAlertWindow = false;
+    let alertReason = "";
+    for (const a of alerts) {
+      const aStart = new Date(a.started_at).getTime() - 30000;
+      const aEnd = a.resolved_at ? new Date(a.resolved_at).getTime() + 30000 : Infinity;
+      if (vTime >= aStart && vTime <= aEnd) {
+        inAlertWindow = true;
+        alertReason = a.trigger_reason;
+        break;
+      }
+    }
+
+    const hrBad = v.hr_avg && (v.hr_avg < cfg.hr_min || v.hr_avg > cfg.hr_max);
+    const tempBad = v.temp_avg && (v.temp_avg < cfg.temp_min || v.temp_avg > cfg.temp_max);
+    const brBad = v.br_avg && (v.br_avg < cfg.breath_min || v.br_avg > cfg.breath_max);
+    const isBad = v.is_alert === 1 || inAlertWindow || hrBad || tempBad || brBad;
+
+    items.push({
+      type: "minute_vitals",
+      at: vTime,
+      time_iso: v.recorded_at,
+      status: isBad ? "alerting" : "normal",
+      hr: v.hr_avg,
+      br: v.br_avg,
+      temp: v.temp_avg,
+      presence: v.presence_ratio > 0.3,
+      alert_reason: alertReason,
+      names: targetNames,
+    });
+  }
+
+  // Sort descending by time
+  items.sort((a, b) => b.at - a.at);
+
+  return json({
+    ok: true,
+    bed_id: bedId,
+    config: cfg,
+    recipients: targetNames,
+    logs: items.slice(0, 100),
+  });
 }
 
 async function handleManualAlert(request, env) {
@@ -1106,6 +1213,39 @@ async function dispatchLineAlert(payload, env) {
       errors.push({ to, status: res.status, body: await res.text() });
     }
   }
+
+  // Record into alert_events table in D1
+  const nowIso = new Date().toISOString();
+  if (event === "ENTER" || event === "ALERTING") {
+    try {
+      await env.DB.prepare(
+        `INSERT INTO alert_events (bed_id, started_at, trigger_reason, peak_hr, peak_br, peak_temp, line_sent, snapshot_data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        deviceId,
+        nowIso,
+        payload.reasons || payload.message || "ค่าสัญญาณชีพหลุดเกณฑ์",
+        num(payload.hr),
+        num(payload.br),
+        num(payload.temp),
+        sent,
+        JSON.stringify(payload)
+      ).run();
+    } catch (err) {
+      console.error("Insert alert_events error:", err);
+    }
+  } else if (event === "RECOVER" || event === "NORMAL") {
+    try {
+      await env.DB.prepare(
+        `UPDATE alert_events
+         SET resolved_at = ?
+         WHERE bed_id = ? AND resolved_at IS NULL`
+      ).bind(nowIso, deviceId).run();
+    } catch (err) {
+      console.error("Resolve alert_events error:", err);
+    }
+  }
+
   return json({ ok: errors.length === 0, sent, tried: targets.length, errors });
 }
 
@@ -1991,7 +2131,7 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
     }
 
     loadHistory();
-    setInterval(loadHistory, 60000);
+    setInterval(loadHistory, 30000);
   </script>
 </body>
 </html>`;
@@ -2112,6 +2252,7 @@ async function handleLineWebhook(request, env) {
 }
 
 const liveVitalsMemoryCache = {};
+const bedAggregationState = {};
 
 async function handlePostBedLive(request, env) {
   const body = await request.json().catch(() => ({}));
@@ -2141,6 +2282,65 @@ async function handlePostBedLive(request, env) {
     ).bind(bedId, status, JSON.stringify(vitals), now).run();
   } catch (err) {
     console.error("D1 bed_live write err:", err);
+  }
+
+  // 1-minute server-side aggregation into vitals_history
+  if (status === "online" && Array.isArray(vitals) && vitals.length >= 10) {
+    let agg = bedAggregationState[bedId];
+    if (!agg) {
+      agg = { lastFlushMs: now, samples: [] };
+      bedAggregationState[bedId] = agg;
+    }
+    agg.samples.push({
+      presence: Number(vitals[0]),
+      hr: Number(vitals[2]),
+      br: Number(vitals[3]),
+      temp: Number(vitals[9]),
+      time: now,
+    });
+
+    if (now - agg.lastFlushMs >= 60000 && agg.samples.length > 0) {
+      const samples = [...agg.samples];
+      agg.samples = [];
+      agg.lastFlushMs = now;
+
+      const validHrs = samples.map((s) => s.hr).filter((h) => h > 0);
+      const validBrs = samples.map((s) => s.br).filter((b) => b > 0);
+      const validTemps = samples.map((s) => s.temp).filter((t) => t > 0);
+      const presences = samples.map((s) => (s.presence > 0 ? 1 : 0));
+
+      if (validHrs.length > 0 || validBrs.length > 0 || validTemps.length > 0) {
+        const hrAvg = validHrs.length ? Math.round(validHrs.reduce((a, b) => a + b, 0) / validHrs.length) : null;
+        const hrMin = validHrs.length ? Math.min(...validHrs) : null;
+        const hrMax = validHrs.length ? Math.max(...validHrs) : null;
+        const brAvg = validBrs.length ? Math.round(validBrs.reduce((a, b) => a + b, 0) / validBrs.length) : null;
+        const brMin = validBrs.length ? Math.min(...validBrs) : null;
+        const brMax = validBrs.length ? Math.max(...validBrs) : null;
+        const tempAvg = validTemps.length ? Number((validTemps.reduce((a, b) => a + b, 0) / validTemps.length).toFixed(1)) : null;
+        const tempMin = validTemps.length ? Math.min(...validTemps) : null;
+        const tempMax = validTemps.length ? Math.max(...validTemps) : null;
+        const presenceRatio = presences.length ? presences.reduce((a, b) => a + b, 0) / presences.length : 1.0;
+
+        const cfg = await getBedConfig(env, bedId);
+        const hrAlarm = hrAvg && (hrAvg < cfg.hr_min || hrAvg > cfg.hr_max);
+        const brAlarm = brAvg && (brAvg < cfg.breath_min || brAvg > cfg.breath_max);
+        const tempAlarm = tempAvg && (tempAvg < cfg.temp_min || tempAvg > cfg.temp_max);
+        const isAlert = hrAlarm || brAlarm || tempAlarm ? 1 : 0;
+
+        const recordedAt = new Date(now).toISOString();
+        try {
+          await env.DB.prepare(
+            `INSERT INTO vitals_history 
+             (bed_id, recorded_at, hr_avg, hr_min, hr_max, br_avg, br_min, br_max, temp_avg, temp_min, temp_max, presence_ratio, is_alert)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            bedId, recordedAt, hrAvg, hrMin, hrMax, brAvg, brMin, brMax, tempAvg, tempMin, tempMax, presenceRatio, isAlert
+          ).run();
+        } catch (err) {
+          console.error("Auto flush vitals_history err:", err);
+        }
+      }
+    }
   }
 
   return json({ ok: true, bed_id: bedId, status: entry.status });

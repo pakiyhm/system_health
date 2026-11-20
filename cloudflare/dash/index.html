@@ -483,13 +483,14 @@
             </div>
 
             <div class="panel mt-4">
-                <div class="panel-header">
-                    <h2><i class="bi bi-journal-text me-2"></i>บันทึกเหตุการณ์</h2>
+                <div class="panel-header d-flex justify-content-between align-items-center">
+                    <h2><i class="bi bi-journal-text me-2"></i>บันทึกเหตุการณ์ (Log ประวัติทุก 1 นาที & การแจ้งเตือน)</h2>
+                    <button class="btn btn-sm btn-outline-secondary" type="button" onclick="if(selectedId) fetchBedLogs(selectedId)"><i class="bi bi-arrow-clockwise me-1"></i>รีเฟรช Log</button>
                 </div>
                 <div class="panel-body">
-                    <p class="form-text mb-3">เห็นเฉพาะตอนเปิดจอนี้ — เครื่องติด/ดับ และแจ้งเตือน พร้อมเวลาและชื่อคนที่ผูกไลน์</p>
+                    <p class="form-text mb-3">บันทึกประวัติค่าสัญญาณชีพทุก 1 นาที และเหตุการณ์แจ้งเตือนฉุกเฉิน / ฟื้นตัว (บันทึกลง Cloud D1 ถาวร — สีแดงจะแสดงจนกว่าจะฟื้นตัว Resolved)</p>
                     <div id="event-log-list" class="event-log-list"></div>
-                    <p class="form-text mt-0 mb-0" id="event-log-empty">ยังไม่มีเหตุการณ์ตั้งแต่เปิดจอนี้</p>
+                    <p class="form-text mt-0 mb-0" id="event-log-empty">ยังไม่มีบันทึกเหตุการณ์สำหรับเตียงนี้</p>
                 </div>
             </div>
         </section>
