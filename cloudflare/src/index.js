@@ -197,7 +197,9 @@ async function ensureSchema(env) {
         bed_id TEXT PRIMARY KEY,
         status TEXT NOT NULL DEFAULT 'offline',
         vitals TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT '',
+        is_abnormal INTEGER NOT NULL DEFAULT 0
       )`
     ).run();
     schemaChecked = true;
@@ -1996,6 +1998,7 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
     function renderChart(history) {
       const labels = [];
       const hrValues = [];
+      const validRows = [];
       let min = 999, max = 0, sum = 0, count = 0;
 
       history.forEach(row => {
@@ -2003,8 +2006,12 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
           const d = new Date(row.recorded_at);
           labels.push(d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0'));
           hrValues.push(Math.round(row.hr_avg));
-          min = Math.min(min, row.hr_avg);
-          max = Math.max(max, row.hr_avg);
+          validRows.push(row);
+          
+          const curMin = (row.hr_min && row.hr_min > 0) ? row.hr_min : row.hr_avg;
+          const curMax = (row.hr_max && row.hr_max > 0) ? row.hr_max : row.hr_avg;
+          min = Math.min(min, curMin);
+          max = Math.max(max, curMax);
           sum += row.hr_avg;
           count++;
         }
@@ -2037,7 +2044,21 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          plugins: { legend: { display: false } },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: function(context) {
+                  const idx = context.dataIndex;
+                  const item = validRows[idx];
+                  if (item && item.hr_max && item.hr_min && item.hr_max !== item.hr_min) {
+                    return ' เฉลี่ย ' + context.parsed.y + ' BPM (ช่วง ' + Math.round(item.hr_min) + ' - ' + Math.round(item.hr_max) + ' BPM)';
+                  }
+                  return ' ชีพจรเฉลี่ย: ' + context.parsed.y + ' BPM';
+                }
+              }
+            }
+          },
           scales: {
             x: { grid: { display: false }, ticks: { maxTicksLimit: 6, font: { size: 10 } } },
             y: { grid: { color: '#f1f5f9' }, min: 40, max: 140, ticks: { font: { size: 10 } } }
@@ -2254,6 +2275,7 @@ async function handleLineWebhook(request, env) {
 const liveVitalsMemoryCache = {};
 const bedAggregationState = {};
 const bedActiveSender = {};
+const recentSendersLog = [];
 
 async function handlePostBedLive(request, env) {
   const body = await request.json().catch(() => ({}));
@@ -2265,36 +2287,83 @@ async function handlePostBedLive(request, env) {
   const vitals = body.vitals || null;
   const now = Date.now();
   const senderId = body.sender_id || "default";
+  const ua = request.headers.get("user-agent") || "";
+  const ip = request.headers.get("cf-connecting-ip") || "";
+
+  recentSendersLog.unshift({
+    ts: now,
+    bed_id: bedId,
+    sender_id: senderId,
+    hr: vitals ? vitals[2] : null,
+    ua: ua.slice(0, 60),
+    ip: ip
+  });
+  if (recentSendersLog.length > 20) recentSendersLog.pop();
 
   // Single-instance sender lock for simulator to avoid conflicting tab transmissions
-  if (senderId !== "default") {
-    const active = bedActiveSender[bedId];
-    if (!active || now - active.ts > 3500) {
-      bedActiveSender[bedId] = { id: senderId, ts: now };
-    } else if (active.id !== senderId) {
-      return json({ ok: false, conflict: true, message: "Another simulator instance is currently active" }, 409);
+  if (bedId === "bed-02") {
+    const isAbnormal = vitals && Array.isArray(vitals) && (
+      vitals[2] > 95 || vitals[2] < 50 || 
+      vitals[0] === 0 || 
+      vitals[9] > 37.8 || vitals[9] < 35.0 || 
+      vitals[3] > 26 || vitals[3] < 10
+    );
+
+    if (isAbnormal) {
+      bedActiveSender[bedId] = { id: senderId, ts: now, isAbnormal: true };
     } else {
-      active.ts = now;
+      const active = bedActiveSender[bedId];
+      if (active && active.isAbnormal && (now - active.ts < 6000) && active.id !== senderId) {
+        return json({ ok: false, conflict: true, message: "Active abnormal test in progress from another tab" }, 200);
+      }
+      if (senderId !== "default") {
+        bedActiveSender[bedId] = { id: senderId, ts: now, isAbnormal: false };
+      }
     }
   }
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO live_logs (bed_id, hr, sender_id, ua, ip, created_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))`
+    ).bind(bedId, vitals ? vitals[2] : null, senderId, ua.slice(0, 100), ip).run();
+  } catch (e) {}
 
   const entry = {
     bed_id: bedId,
     vitals: vitals,
     status: status,
-    updated_at: now
+    updated_at: now,
+    sender_id: senderId,
+    ua: ua.slice(0, 80),
+    ip: ip
   };
   liveVitalsMemoryCache[bedId] = entry;
 
+  const isAbnormalVal = vitals && Array.isArray(vitals) && (
+    vitals[2] > 95 || vitals[2] < 50 || 
+    vitals[0] === 0 || 
+    vitals[9] > 37.8 || vitals[9] < 35.0 || 
+    vitals[3] > 26 || vitals[3] < 10
+  ) ? 1 : 0;
+
   try {
     await env.DB.prepare(
-      `INSERT INTO bed_live (bed_id, status, vitals, updated_at)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO bed_live (bed_id, status, vitals, updated_at, sender_id, is_abnormal)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(bed_id) DO UPDATE SET
          status = excluded.status,
          vitals = excluded.vitals,
-         updated_at = excluded.updated_at`
-    ).bind(bedId, status, JSON.stringify(vitals), now).run();
+         updated_at = excluded.updated_at,
+         sender_id = excluded.sender_id,
+         is_abnormal = excluded.is_abnormal
+       WHERE (
+         sender_id = excluded.sender_id
+         OR excluded.is_abnormal = 1
+         OR is_abnormal = 0
+         OR updated_at < excluded.updated_at - 4000
+       )`
+    ).bind(bedId, status, JSON.stringify(vitals), now, senderId, isAbnormalVal).run();
   } catch (err) {
     console.error("D1 bed_live write err:", err);
   }
@@ -2367,23 +2436,22 @@ async function handleGetBedLive(request, env, url) {
     return json({ error: "missing bed_id" }, 400);
   }
   const now = Date.now();
-  let entry = liveVitalsMemoryCache[bedId];
-  if (!entry || (now - entry.updated_at > 12000)) {
-    try {
-      const row = await env.DB.prepare("SELECT status, vitals, updated_at FROM bed_live WHERE bed_id = ?").bind(bedId).first();
-      if (row) {
-        let vitals = null;
-        try { vitals = JSON.parse(row.vitals); } catch (e) {}
-        entry = {
-          bed_id: bedId,
-          status: row.status,
-          vitals: vitals,
-          updated_at: Number(row.updated_at)
-        };
-        liveVitalsMemoryCache[bedId] = entry;
-      }
-    } catch (e) {}
-  }
+  let entry = null;
+  try {
+    const row = await env.DB.prepare("SELECT status, vitals, updated_at, sender_id, is_abnormal FROM bed_live WHERE bed_id = ?").bind(bedId).first();
+    if (row) {
+      let vitals = null;
+      try { vitals = JSON.parse(row.vitals); } catch (e) {}
+      entry = {
+        bed_id: bedId,
+        status: row.status,
+        vitals: vitals,
+        updated_at: Number(row.updated_at),
+        sender_id: row.sender_id,
+        is_abnormal: row.is_abnormal
+      };
+    }
+  } catch (e) {}
 
   if (!entry || (now - entry.updated_at > 15000) || entry.status === "offline") {
     return json({ ok: true, bed_id: bedId, status: "offline", vitals: null, age_ms: entry ? now - entry.updated_at : null });
@@ -2394,7 +2462,9 @@ async function handleGetBedLive(request, env, url) {
     bed_id: bedId,
     status: entry.status,
     vitals: entry.vitals,
-    age_ms: now - entry.updated_at
+    age_ms: now - entry.updated_at,
+    sender_id: entry.sender_id || "default",
+    is_abnormal: entry.is_abnormal
   });
 }
 
@@ -2662,14 +2732,61 @@ function simulatorPageHtml(broker, cfg, alertKey) {
       log("⚡ แท็บนี้ถูกตั้งเป็นตัวส่งสัญญาณหลัก (Primary Active Instance)", "info");
     }
 
+    function syncKnobsToOtherTabs() {
+      const state = { hr: targetHr, temp: targetTemp, br: targetBr, presence: targetPresence };
+      try {
+        localStorage.setItem("quiet_bed02_knobs", JSON.stringify(state));
+      } catch (e) {}
+      if (simChannel) {
+        simChannel.postMessage({ type: "SYNC_KNOBS", state });
+      }
+    }
+
+    function applyKnobState(state) {
+      if (!state) return;
+      if (typeof state.hr === "number") {
+        targetHr = state.hr;
+        const el = document.getElementById("rngHr");
+        if (el) el.value = targetHr;
+        const txt = document.getElementById("valHrText");
+        if (txt) txt.textContent = targetHr;
+      }
+      if (typeof state.temp === "number") {
+        targetTemp = state.temp;
+        const el = document.getElementById("rngTemp");
+        if (el) el.value = targetTemp;
+        const txt = document.getElementById("valTempText");
+        if (txt) txt.textContent = targetTemp.toFixed(1);
+      }
+      if (typeof state.br === "number") {
+        targetBr = state.br;
+        const el = document.getElementById("rngBr");
+        if (el) el.value = targetBr;
+        const txt = document.getElementById("valBrText");
+        if (txt) txt.textContent = targetBr;
+      }
+      if (typeof state.presence === "number") {
+        targetPresence = state.presence;
+        const p1 = document.getElementById("btnPr1");
+        const p0 = document.getElementById("btnPr0");
+        if (p1) p1.className = targetPresence ? "btn btn-outline-success active" : "btn btn-outline-secondary";
+        if (p0) p0.className = !targetPresence ? "btn btn-outline-danger active" : "btn btn-outline-secondary";
+        const note = document.getElementById("distNote");
+        if (note) note.textContent = targetPresence ? "คนนอนบนเตียง ระยะตรวจจับ: 60.5 cm" : "เตียงว่าง ไม่มีคนบนเตียง ระยะ: 0 cm";
+      }
+    }
+
     if (simChannel) {
       simChannel.onmessage = (e) => {
-        if (e.data && e.data.type === "CLAIM_MASTER" && e.data.id !== SIM_INSTANCE_ID) {
+        if (!e.data) return;
+        if (e.data.type === "CLAIM_MASTER" && e.data.id !== SIM_INSTANCE_ID) {
           if (isPrimaryTab) {
             isPrimaryTab = false;
             log("⚠️ มีหน้าจำลองแท็บอื่นเปิดใช้งาน แท็บนี้จึงหยุดส่งสัญญาณเพื่อไม่ให้ตัวเลขสวิง", "warn");
             updateInstanceUI();
           }
+        } else if (e.data.type === "SYNC_KNOBS" && e.data.state) {
+          applyKnobState(e.data.state);
         }
       };
     }
@@ -2681,12 +2798,24 @@ function simulatorPageHtml(broker, cfg, alertKey) {
           log("⚠️ มีหน้าจำลองแท็บอื่นทำงานอยู่ แท็บนี้จึงหยุดส่งสัญญาณเพื่อไม่ให้ตัวเลขสวิง", "warn");
           updateInstanceUI();
         }
+      } else if (e.key === "quiet_bed02_knobs" && e.newValue) {
+        try {
+          applyKnobState(JSON.parse(e.newValue));
+        } catch (err) {}
       }
     });
 
     window.addEventListener("focus", () => {
-      if (!isPrimaryTab) claimMasterTab("window_focus");
+      claimMasterTab("window_focus");
       syncConfigFromCloud();
+    });
+
+    window.addEventListener("pointerdown", () => {
+      if (!isPrimaryTab) claimMasterTab("pointerdown");
+    });
+
+    window.addEventListener("touchstart", () => {
+      if (!isPrimaryTab) claimMasterTab("touchstart");
     });
 
     document.addEventListener("click", () => {
@@ -2882,14 +3011,18 @@ function simulatorPageHtml(broker, cfg, alertKey) {
     }
 
     function setPresence(val) {
+      claimMasterTab("setPresence");
       targetPresence = val ? 1 : 0;
       document.getElementById("btnPr1").className = targetPresence ? "btn btn-outline-success active" : "btn btn-outline-secondary";
       document.getElementById("btnPr0").className = !targetPresence ? "btn btn-outline-danger active" : "btn btn-outline-secondary";
       document.getElementById("distNote").textContent = targetPresence ? "คนนอนบนเตียง ระยะตรวจจับ: 60.5 cm" : "เตียงว่าง ไม่มีคนบนเตียง ระยะ: 0 cm";
       log("mmWave Radar set: " + (targetPresence ? "Occupied (60.5 cm)" : "Empty bed (0 cm)"), "info");
+      syncKnobsToOtherTabs();
+      stepHardware();
     }
 
     function setVal(type, val) {
+      claimMasterTab("setVal_" + type);
       if (type === "hr") {
         targetHr = Number(val);
         document.getElementById("rngHr").value = targetHr;
@@ -2904,9 +3037,12 @@ function simulatorPageHtml(broker, cfg, alertKey) {
         document.getElementById("valBrText").textContent = targetBr;
       }
       log(\`Set \${type.toUpperCase()}: \${val}\`, "info");
+      syncKnobsToOtherTabs();
+      stepHardware();
     }
 
     function onRangeChange(type, val) {
+      claimMasterTab("range_" + type);
       if (type === "hr") {
         targetHr = Number(val);
         document.getElementById("valHrText").textContent = targetHr;
@@ -2917,9 +3053,12 @@ function simulatorPageHtml(broker, cfg, alertKey) {
         targetBr = Number(val);
         document.getElementById("valBrText").textContent = targetBr;
       }
+      syncKnobsToOtherTabs();
+      stepHardware();
     }
 
     function resetToNormal() {
+      claimMasterTab("resetToNormal");
       targetPresence = 1;
       targetHr = 72;
       targetTemp = 36.5;
@@ -2929,6 +3068,8 @@ function simulatorPageHtml(broker, cfg, alertKey) {
       setVal("temp", 36.5);
       setVal("br", 16);
       log("Reset all sensors to NORMAL baseline (72 / 36.5 / 16)", "info");
+      syncKnobsToOtherTabs();
+      stepHardware();
     }
 
     // Main Hardware Loop: runs every 1000ms
