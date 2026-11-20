@@ -1,6 +1,8 @@
 const FAMILY_COOKIE = "qh_uid";
 const ADMIN_COOKIE = "qh_admin";
 
+let schemaChecked = false;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -20,6 +22,18 @@ export default {
       }
       if (request.method === "POST" && url.pathname === "/bind") {
         return handleBind(request, env);
+      }
+      if (request.method === "POST" && url.pathname === "/unbind") {
+        return handleUnbind(request, env);
+      }
+      if (request.method === "GET" && url.pathname === "/api/vitals/history") {
+        return handleGetVitalsHistory(request, env, url);
+      }
+      if (request.method === "POST" && url.pathname === "/admin/api/vitals/aggregate") {
+        return handlePostVitalsAggregate(request, env);
+      }
+      if (request.method === "POST" && url.pathname === "/admin/api/alert/manual") {
+        return handleManualAlert(request, env);
       }
       if (request.method === "GET" && url.pathname === "/admin") {
         return handleAdmin(request, env);
@@ -68,19 +82,57 @@ export default {
 };
 
 async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS boards (
-      bed_id TEXT PRIMARY KEY,
-      created_at TEXT NOT NULL,
-      created_by TEXT NOT NULL DEFAULT ''
-    )`
-  ).run();
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    )`
-  ).run();
+  if (schemaChecked) return;
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS boards (
+        bed_id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        created_by TEXT NOT NULL DEFAULT ''
+      )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS vitals_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bed_id TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        hr_avg REAL,
+        hr_min REAL,
+        hr_max REAL,
+        br_avg REAL,
+        br_min REAL,
+        br_max REAL,
+        temp_avg REAL,
+        temp_min REAL,
+        temp_max REAL,
+        presence_ratio REAL NOT NULL DEFAULT 1.0,
+        is_alert INTEGER NOT NULL DEFAULT 0
+      )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bed_id TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        resolved_at TEXT,
+        trigger_reason TEXT NOT NULL,
+        peak_hr REAL,
+        peak_br REAL,
+        peak_temp REAL,
+        line_sent INTEGER NOT NULL DEFAULT 0,
+        snapshot_data TEXT NOT NULL DEFAULT ''
+      )`
+    ).run();
+    schemaChecked = true;
+  } catch (err) {
+    console.error("ensureSchema error:", err);
+  }
 }
 
 function json(data, status = 200) {
@@ -124,7 +176,7 @@ async function handleFamilyHome(request, env) {
     .bind(user.user_id)
     .first();
   if (sub && sub.bed_id) {
-    return page(doneHtml(user.display_name, sub.bed_id));
+    return page(familyBedViewHtml(user, sub.bed_id, env));
   }
   return page(bindHtml(user.display_name, boards));
 }
@@ -196,7 +248,93 @@ async function handleBind(request, env) {
   )
     .bind(user.user_id, bed, now)
     .run();
-  return page(doneHtml(user.display_name, bed));
+  return Response.redirect(new URL("/", request.url).toString(), 302);
+}
+
+async function handleUnbind(request, env) {
+  const user = await requireFamily(request, env);
+  if (!user) {
+    return Response.redirect(new URL("/login", request.url).toString(), 302);
+  }
+  await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
+  return Response.redirect(new URL("/", request.url).toString(), 302);
+}
+
+async function handleGetVitalsHistory(request, env, url) {
+  const bedId = normalizeBed(url.searchParams.get("bed_id"));
+  if (!bedId) {
+    return json({ error: "missing bed_id" }, 400);
+  }
+  const hours = Math.min(72, Math.max(1, parseInt(url.searchParams.get("hours") || "24", 10)));
+  const since = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  const rows = await env.DB.prepare(
+    `SELECT recorded_at, hr_avg, hr_min, hr_max, br_avg, temp_avg, presence_ratio, is_alert
+     FROM vitals_history
+     WHERE bed_id = ? AND recorded_at >= ?
+     ORDER BY recorded_at ASC
+     LIMIT 2000`
+  )
+    .bind(bedId, since)
+    .all();
+  return json({ ok: true, bed_id: bedId, hours, count: (rows.results || []).length, history: rows.results || [] });
+}
+
+async function handlePostVitalsAggregate(request, env) {
+  const key = request.headers.get("x-alert-key") || "";
+  const isAdm = await isAdmin(request, env);
+  if (!isAdm && (!env.ALERT_HOOK_KEY || key !== env.ALERT_HOOK_KEY)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const bedId = normalizeBed(body.bed_id);
+  if (!bedId) {
+    return json({ error: "invalid bed_id" }, 400);
+  }
+  const now = body.recorded_at || new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO vitals_history 
+     (bed_id, recorded_at, hr_avg, hr_min, hr_max, br_avg, br_min, br_max, temp_avg, temp_min, temp_max, presence_ratio, is_alert)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      bedId,
+      now,
+      num(body.hr_avg),
+      num(body.hr_min),
+      num(body.hr_max),
+      num(body.br_avg),
+      num(body.br_min),
+      num(body.br_max),
+      num(body.temp_avg),
+      num(body.temp_min),
+      num(body.temp_max),
+      num(body.presence_ratio != null ? body.presence_ratio : 1.0),
+      body.is_alert ? 1 : 0
+    )
+    .run();
+  return json({ ok: true });
+}
+
+async function handleManualAlert(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const deviceId = normalizeBed(body.bed_id);
+  if (!deviceId) {
+    return json({ error: "invalid bed_id" }, 400);
+  }
+  const reason = String(body.reason || "แจ้งเตือนฉุกเฉินจากผู้ดูแลที่หน้าจอ");
+  const payload = {
+    device_id: deviceId,
+    event: "ENTER",
+    state: "ALERTING",
+    hr: body.hr != null ? body.hr : 130,
+    br: body.br != null ? body.br : 24,
+    temp: body.temp != null ? body.temp : 38.8,
+    message: reason,
+  };
+  return dispatchLineAlert(payload, env);
 }
 
 async function handleAdmin(request, env) {
@@ -405,10 +543,8 @@ function formatDuration(sec) {
 }
 
 const DEFAULT_LINE_TEMPLATES = {
-  online: "🟢 {device_id} เชื่อมต่อแล้ว\n⏰ {time}\n{mqtt_line}",
-  enter: "🔴 แจ้งเตือน {device_id}\n{hr_line}\n{br_line}\n{temp_line}\n⏰ {time}\n{streak_line}",
-  repeat:
-    "🟠 ยังพบผิดปกติ {device_id}{repeat_n}\n{repeat_vitals}{elapsed_line}\n⏰ {time}",
+  enter: "🔴 แจ้งเตือนฉุกเฉิน: {device_id}\n⚠️ พบค่าสัญญาณชีพหลุดเกณฑ์ต่อเนื่อง\n{hr_line}\n{br_line}\n{temp_line}\n⏰ {time}\n{streak_line}",
+  repeat: "🟠 ยังพบผิดปกติ: {device_id}{repeat_n}\n{repeat_vitals}{elapsed_line}\n⏰ {time}",
   recover: "✅ {device_id} กลับสู่ปกติแล้ว\n{vitals_row}{duration_line}\n⏰ {time}",
 };
 
@@ -439,7 +575,6 @@ function lineVars(payload) {
   const count = num(payload.count);
   const elapsed = num(payload.elapsed_sec);
   const lineN = num(payload.line_n);
-  const rssi = num(payload.wifi_rssi);
   const elapsedText = elapsed != null ? formatDuration(elapsed) : "";
   const streakBits = [];
   if (count != null) {
@@ -448,53 +583,27 @@ function lineVars(payload) {
   if (elapsedText) {
     streakBits.push(elapsedText);
   }
-  const hrShort =
-    hr != null
-      ? "❤️ " +
-        Math.round(hr) +
-        " BPM" +
-        (hrMin != null && hrMax != null ? " (" + hrMin + "-" + hrMax + ")" : "")
-      : "";
-  const brShort = br != null ? "🫁 " + Math.round(br) + " RPM" : "";
-  const tempShort = temp != null ? "🌡 " + temp.toFixed(1) + "°C" : "";
+
   let durationLine = "";
-  if (elapsed != null || count != null) {
-    durationLine = "\n⏱ ผิดปกติทั้งหมด";
-    if (elapsedText) {
-      durationLine += " " + elapsedText;
-    }
-    if (count != null) {
-      durationLine += " (นับ " + count + " ครั้ง)";
-    }
+  if (elapsed != null && elapsed > 0) {
+    durationLine = "\n⏱ ผิดปกติต่อเนื่องรวม " + formatDuration(elapsed);
   }
+
   return {
     device_id: id,
     time: now,
-    hr: hr != null ? String(Math.round(hr)) : "",
-    br: br != null ? String(Math.round(br)) : "",
-    temp: temp != null ? temp.toFixed(1) : "",
-    hr_min: hrMin != null ? String(hrMin) : "",
-    hr_max: hrMax != null ? String(hrMax) : "",
-    br_min: brMin != null ? String(brMin) : "",
-    br_max: brMax != null ? String(brMax) : "",
-    temp_min: tMin != null ? String(tMin) : "",
-    temp_max: tMax != null ? String(tMax) : "",
-    count: count != null ? String(count) : "",
-    elapsed: elapsedText,
-    line_n: lineN != null ? String(lineN) : "",
-    wifi_rssi: rssi != null ? String(rssi) : "",
-    mqtt_line: rssi != null ? "📡 WiFi: " + rssi + " dBm | MQTT: HiveMQ" : "📡 MQTT: HiveMQ",
-    hr_line: vitalLine("❤️", "อัตราหัวใจ", hr, "BPM", hrMin, hrMax, 0),
-    br_line: vitalLine("🫁", "การหายใจ", br, "RPM", brMin, brMax, 0),
-    temp_line: vitalLine("🌡", "อุณหภูมิ", temp, "°C", tMin, tMax, 1),
-    hr_short: hrShort,
-    br_short: brShort,
-    temp_short: tempShort,
-    repeat_vitals: [hrShort, brShort, tempShort].filter(Boolean).join("\n"),
+    hr_line: vitalLine("❤️", "หัวใจ", hr, "BPM", hrMin, hrMax, 0),
+    br_line: vitalLine("🫁", "การหายใจ", br, "ครั้ง/นาที", brMin, brMax, 0),
+    temp_line: vitalLine("🌡️", "อุณหภูมิ", temp, "°C", tMin, tMax, 1),
+    repeat_vitals: [
+      vitalLine("❤️", "หัวใจ", hr, "BPM", hrMin, hrMax, 0),
+      vitalLine("🫁", "การหายใจ", br, "ครั้ง/นาที", brMin, brMax, 0),
+      vitalLine("🌡️", "อุณหภูมิ", temp, "°C", tMin, tMax, 1),
+    ].join("\n"),
     vitals_row: [
       hr != null ? "❤️ " + Math.round(hr) + " BPM" : "",
-      brShort,
-      tempShort,
+      br != null ? "🫁 " + Math.round(br) + " ครั้ง/นาที" : "",
+      temp != null ? "🌡️ " + temp.toFixed(1) + " °C" : "",
     ]
       .filter(Boolean)
       .join(" | "),
@@ -514,14 +623,10 @@ function vitalLine(icon, label, value, unit, min, max, digits) {
     return icon + " " + label + ": " + txt + " " + unit;
   }
   if (value < min) {
-    return (
-      icon + " " + label + ": " + txt + " " + unit + " ต่ำ\n   (ต่ำกว่าเกณฑ์ " + min + "-" + max + ")"
-    );
+    return icon + " " + label + ": " + txt + " " + unit + " (ต่ำกว่าเกณฑ์ " + min + "-" + max + ")";
   }
   if (value > max) {
-    return (
-      icon + " " + label + ": " + txt + " " + unit + " สูง\n   (เกินเกณฑ์ " + min + "-" + max + ")"
-    );
+    return icon + " " + label + ": " + txt + " " + unit + " (เกินเกณฑ์ " + min + "-" + max + ")";
   }
   return icon + " " + label + ": " + txt + " " + unit + " ปกติ";
 }
@@ -529,15 +634,13 @@ function vitalLine(icon, label, value, unit, min, max, digits) {
 function composeLineText(payload, templates) {
   const event = String(payload.event || payload.state || "").toUpperCase();
   const key =
-    event === "ONLINE"
-      ? "online"
-      : event === "ENTER" || event === "ALERTING"
-        ? "enter"
-        : event === "REPEAT"
-          ? "repeat"
-          : event === "RECOVER" || event === "NORMAL"
-            ? "recover"
-            : "";
+    event === "ENTER" || event === "ALERTING"
+      ? "enter"
+      : event === "REPEAT"
+        ? "repeat"
+        : event === "RECOVER" || event === "NORMAL"
+          ? "recover"
+          : "";
   if (!key) {
     return String(payload.message || JSON.stringify(payload)).slice(0, 900);
   }
@@ -598,16 +701,36 @@ async function handlePutLineTemplates(request, env) {
 
 async function handleAlert(request, env) {
   const key = request.headers.get("x-alert-key") || "";
-  if (!env.ALERT_HOOK_KEY || key !== env.ALERT_HOOK_KEY) {
+  const isAdm = await isAdmin(request, env);
+  if (!isAdm && (!env.ALERT_HOOK_KEY || key !== env.ALERT_HOOK_KEY)) {
     return json({ error: "unauthorized" }, 401);
   }
   const payload = await request.json().catch(() => ({}));
+  return dispatchLineAlert(payload, env);
+}
+
+async function dispatchLineAlert(payload, env) {
   const deviceId = normalizeBed(payload.device_id);
   const boards = await listBoards(env);
   if (!deviceId || !boards.includes(deviceId)) {
     return json({ error: "unknown board" }, 400);
   }
-  const text = composeLineText(payload, await loadLineTemplates(env)).slice(0, 900);
+  
+  // FILTER: Only send LINE alerts for emergency events (ENTER, ALERTING, REPEAT, RECOVER)
+  // Skip ONLINE greetings to prevent spam
+  const event = String(payload.event || payload.state || "").toUpperCase();
+  if (event === "ONLINE") {
+    return json({ ok: true, sent: 0, reason: "online notifications skipped" });
+  }
+
+  const templates = await loadLineTemplates(env);
+  let text = composeLineText(payload, templates);
+
+  const baseUrl = env.LINE_LOGIN_CALLBACK
+    ? new URL(env.LINE_LOGIN_CALLBACK).origin
+    : "https://quiet-health.pakiyhm.workers.dev";
+  text += `\n\n👉 ดูเตียงคนไข้สด: ${baseUrl}/`;
+
   const targets = await targetsForBed(env, deviceId);
   if (targets.length === 0) {
     return json({ ok: true, sent: 0, reason: "no recipients" });
@@ -626,7 +749,7 @@ async function handleAlert(request, env) {
       },
       body: JSON.stringify({
         to,
-        messages: [{ type: "text", text }],
+        messages: [{ type: "text", text: text.slice(0, 950) }],
       }),
     });
     if (res.ok) {
@@ -657,7 +780,7 @@ function cookie(request, name) {
 }
 
 function escapeHtml(s) {
-  return String(s)
+  return String(s || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -671,14 +794,16 @@ function shell(title, inner) {
 <title>${escapeHtml(title)}</title>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  body{font-family:"Noto Sans Thai",system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:24px}
-  main{max-width:420px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px}
-  h1{margin:0 0 16px;font-size:28px}
+  body{font-family:"Noto Sans Thai",system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:20px}
+  main{max-width:440px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:18px;padding:24px;box-shadow:0 10px 15px -3px rgba(0,0,0,0.05)}
+  h1{margin:0 0 16px;font-size:24px;font-weight:700}
   ol,ul{padding-left:20px;line-height:1.7}
-  a{color:#0284c7}
-  button,input{font:inherit;padding:10px 12px;border-radius:10px;border:1px solid #cbd5e1;width:100%;box-sizing:border-box}
-  button{background:#0284c7;color:#fff;border:0;cursor:pointer;margin-top:8px}
-  code{background:#f8fafc;padding:2px 6px;border-radius:6px}
+  a{color:#0284c7;text-decoration:none}
+  a:hover{text-decoration:underline}
+  button,input{font:inherit;padding:12px 14px;border-radius:12px;border:1px solid #cbd5e1;width:100%;box-sizing:border-box}
+  button{background:#0284c7;color:#fff;border:0;cursor:pointer;margin-top:8px;font-weight:600}
+  button:hover{background:#0369a1}
+  code{background:#f8fafc;padding:3px 7px;border-radius:6px;font-weight:600;color:#0369a1}
   .ok{color:#047857}
   .err{color:#b91c1c}
 </style></head><body><main>${inner}</main></body></html>`;
@@ -687,17 +812,18 @@ function shell(title, inner) {
 function familyHomeHtml() {
   return shell(
     "รับการแจ้งเตือน",
-    `<h1>รับการแจ้งเตือนในไลน์</h1>
-     <p>เมื่อค่าบนเตียงผิดปกติ ระบบจะส่งข้อความมาที่ไลน์ของคุณ</p>
-     <p style="background:#fef2f2;padding:12px;border-radius:12px;font-size:14px">ไม่ใช่เครื่องมือแพทย์ ไม่ใช้แทนการเรียกหมอ</p>
-     <ol>
-       <li>แอดเพื่อนไลน์ <strong>good good</strong></li>
-       <li>กดปุ่มด้านล่าง เข้าสู่ระบบด้วยไลน์</li>
-       <li>กรอกรหัสเครื่องที่ติดไว้ เช่น <code>bed-01</code></li>
-       <li>เสร็จแล้วปิดหน้านี้ได้ รอข้อความในไลน์</li>
+    `<h1>ติดตามเตียงคนไข้</h1>
+     <p style="color:#64748b;font-size:15px;margin-bottom:18px">ผูกเตียงคนไข้กับ LINE OA เพื่อรับแจ้งเตือนฉุกเฉิน และกดดูชีพจรสดได้ตลอดเวลา</p>
+     <div style="background:#fef2f2;border:1px solid #fee2e2;color:#991b1b;padding:12px 14px;border-radius:12px;font-size:13px;line-height:1.5;margin-bottom:20px">
+       ⚠️ <strong>ระบบเฝ้าระวังเบื้องต้น</strong> ไม่ใช่เครื่องมือแพทย์ ไม่ใช้แทนการเรียกรถฉุกเฉิน (โทร 1669)
+     </div>
+     <ol style="color:#334155;font-size:14px;margin-bottom:24px">
+       <li>เข้าสู่ระบบด้วย LINE บัญชีของคุณ</li>
+       <li>กรอกรหัสเตียง เช่น <code>bed-01</code></li>
+       <li>กดเข้าดูชีพจรสด และกราฟย้อนหลัง 24 ชม. ได้ทันที</li>
      </ol>
-     <p><a href="/login"><button type="button">เข้าสู่ระบบด้วยไลน์</button></a></p>
-     <p style="font-size:14px"><a href="/help">อ่านวิธีใช้แบบละเอียด</a></p>`
+     <p><a href="/login"><button type="button">เข้าสู่ระบบด้วย LINE</button></a></p>
+     <p style="font-size:13px;text-align:center;margin-top:16px"><a href="/help">วิธีใช้ระบบอย่างละเอียด</a></p>`
   );
 }
 
@@ -706,26 +832,20 @@ function helpHtml() {
     "วิธีใช้",
     `<h1>วิธีใช้ Quiet Health</h1>
      <p style="background:#fef2f2;padding:12px;border-radius:12px;font-size:14px">ช่วยเฝ้าเตียงแล้วส่งไลน์เมื่อค่าผิดปกติ <strong>ไม่ใช่เครื่องมือแพทย์</strong></p>
-     <h2 style="font-size:18px">คนที่บ้าน</h2>
+     <h2 style="font-size:18px">คนที่บ้าน (ผู้ดูแล)</h2>
      <ol>
-       <li>แอดเพื่อนไลน์ <strong>good good</strong></li>
-       <li>เปิด <a href="/">หน้าผูกเครื่อง</a> เข้าสู่ระบบด้วยไลน์</li>
-       <li>กรอกรหัสบนเครื่อง เช่น <code>bed-01</code></li>
-       <li>ปิดหน้าได้ รอข้อความในไลน์</li>
+       <li>แอดเพื่อนไลน์ Official Account</li>
+       <li>กดปุ่ม <strong>"ดูเตียงของฉัน"</strong> บน Rich Menu</li>
+       <li>กรอกรหัสเตียง เช่น <code>bed-01</code></li>
+       <li>หน้าจอจะแสดงค่าชีพจรสด กราฟย้อนหลัง 24 ชม. และแจ้งเตือนเมื่อหลุดเกณฑ์</li>
      </ol>
-     <p>ถ้าขึ้นว่ายังไม่พบรหัส ให้คนติดตั้งกดเพิ่มเครื่องในจอดูแลก่อน</p>
-     <h2 style="font-size:18px">คนดูจอ</h2>
+     <h2 style="font-size:18px">คนดูจอ (Admin)</h2>
      <ol>
        <li>เปิด <a href="/admin">จอดูแลเตียง</a> ใส่รหัสผ่านที่ได้รับ</li>
        <li>เสียบปลั๊กเครื่อง รอรหัสโผล่ แล้วกดเพิ่มเข้าระบบ</li>
-       <li>กดการ์ดเตียงเพื่อดูค่า ตั้งเกณฑ์ และดูคนที่รับไลน์</li>
+       <li>ดูค่าสดทุก 0.5 วินาที และกดส่งเตือนไลน์ได้จากหน้าจอ</li>
      </ol>
-     <h2 style="font-size:18px">วางเครื่อง</h2>
-     <ul>
-       <li>หันเซ็นเซอร์เข้าหาคนบนเตียง อย่าคว่ำลงโต๊ะ</li>
-       <li>เสียบปลั๊ก รอประมาณ 1 นาที</li>
-     </ul>
-     <p><a href="/">กลับไปผูกเครื่อง</a></p>`
+     <p><a href="/">กลับไปหน้าหลัก</a></p>`
   );
 }
 
@@ -759,28 +879,393 @@ function adminLoginHtml(error) {
 function bindHtml(name, boards, error) {
   const hint = boards.length ? boards.join(", ") : "ยังไม่มีเครื่อง";
   return shell(
-    "ผูกเครื่อง",
-    `<h1>ผูกเครื่อง</h1>
-     <p>สวัสดี <strong>${escapeHtml(name || "")}</strong></p>
-     ${error ? `<p class="err">${escapeHtml(error)}</p>` : "<p>ใส่รหัสเครื่องที่ติดไว้ เช่น bed-01 เพื่อรับข้อความไลน์เมื่อค่าผิดปกติ</p>"}
+    "ผูกเตียงคนไข้",
+    `<h1>ผูกเตียงคนไข้</h1>
+     <p style="color:#64748b;margin-bottom:12px">สวัสดีคุณ <strong>${escapeHtml(name || "ผู้ดูแล")}</strong></p>
+     ${error ? `<p class="err">${escapeHtml(error)}</p>` : "<p style='font-size:14px;color:#334155'>ใส่รหัสเตียง เช่น <code>bed-01</code> เพื่อเปิดดูคนไข้และรับแจ้งเตือนเมื่อหัวใจ/หายใจผิดปกติ</p>"}
      <form method="post" action="/bind">
-       <p><input name="bed_id" placeholder="${escapeHtml(hint)}" required></p>
-       <p><button type="submit">บันทึก</button></p>
+       <p><input name="bed_id" placeholder="${escapeHtml(hint)}" required autofocus></p>
+       <p><button type="submit">บันทึกและเปิดดูเตียง</button></p>
      </form>
-     <p style="font-size:14px"><a href="/help">อ่านวิธีใช้</a></p>`
+     <p style="font-size:13px;text-align:center;margin-top:16px"><a href="/help">วิธีใช้ระบบ</a></p>`
   );
 }
 
-function doneHtml(name, bed) {
-  return shell(
-    "สำเร็จ",
-    `<h1 class="ok">ผูกเครื่องแล้ว</h1>
-     <p><strong>${escapeHtml(name || "")}</strong> จะได้รับข้อความไลน์จากเครื่อง <code>${escapeHtml(bed)}</code></p>
-     <p>ปิดหน้านี้ได้เลย ไม่ต้องเปิดค้าง รอข้อความในไลน์เมื่อมีเรื่อง</p>
-     <p style="font-size:14px"><a href="/help">อ่านวิธีใช้</a></p>`
-  );
+function familyBedViewHtml(user, bedId, env) {
+  const broker = {
+    url: env.MQTT_WSS_URL || "",
+    username: env.MQTT_USERNAME || "",
+    password: env.MQTT_PASSWORD || "",
+  };
+  return `<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>เตียง ${escapeHtml(bedId)} — Quiet Health</title>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="/dash/mqtt.min.js"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card-bg: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --primary: #0284c7;
+      --success: #10b981;
+      --danger: #ef4444;
+      --warning: #f59e0b;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: "Noto Sans Thai", "Inter", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 16px;
+      padding-bottom: 40px;
+    }
+    .container { max-width: 480px; margin: 0 auto; }
+    .header-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .user-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: #e0f2fe;
+      color: #0369a1;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .user-pill img { width: 22px; height: 22px; border-radius: 50%; object-fit: cover; }
+    .live-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
+      70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+      100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+    .hero-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 4px 6px -1px rgba(0,0,0,0.03);
+      text-align: center;
+    }
+    .hero-title { font-size: 14px; color: var(--muted); margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .bed-badge {
+      display: inline-block;
+      font-size: 26px;
+      font-weight: 700;
+      color: var(--primary);
+      margin-bottom: 10px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 16px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 600;
+      background: #f1f5f9;
+      color: var(--muted);
+      transition: all 0.3s;
+    }
+    .status-pill.status-normal { background: #dcfce7; color: #15803d; }
+    .status-pill.status-empty { background: #f1f5f9; color: #64748b; }
+    .status-pill.status-alert { background: #fee2e2; color: #b91c1c; }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .metric-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px 10px;
+      text-align: center;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.02);
+    }
+    .metric-icon { font-size: 20px; margin-bottom: 4px; }
+    .metric-val {
+      font-size: 24px;
+      font-weight: 700;
+      line-height: 1.1;
+      font-family: "Inter", sans-serif;
+      margin: 4px 0 2px;
+    }
+    .metric-unit { font-size: 11px; color: var(--muted); }
+    .chart-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 4px 6px -1px rgba(0,0,0,0.03);
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .chart-title { font-size: 15px; font-weight: 600; margin: 0; }
+    .chart-sub { font-size: 12px; color: var(--muted); }
+    .stats-row {
+      display: flex;
+      justify-content: space-around;
+      background: #f8fafc;
+      border-radius: 12px;
+      padding: 10px;
+      margin-top: 12px;
+      font-size: 12px;
+    }
+    .stats-item span { font-weight: 700; color: var(--text); }
+    .action-row {
+      display: flex;
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .btn-action {
+      flex: 1;
+      padding: 12px;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      cursor: pointer;
+      text-align: center;
+      text-decoration: none;
+    }
+    .btn-action:hover { background: #f8fafc; color: var(--text); }
+    .footer-note {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+      margin-top: 24px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header-bar">
+      <div class="user-pill">
+        ${user.picture_url ? `<img src="${escapeHtml(user.picture_url)}">` : ""}
+        <span>${escapeHtml(user.display_name || "ผู้ดูแล")}</span>
+      </div>
+      <div style="font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px;">
+        <span class="live-dot" id="liveDot"></span>
+        <span id="liveStatusText">ดูสด</span>
+      </div>
+    </div>
+
+    <div class="hero-card">
+      <div class="hero-title">สถานะเตียงปัจจุบัน</div>
+      <div class="bed-badge">${escapeHtml(bedId)}</div>
+      <div>
+        <span class="status-pill status-normal" id="mainStatusPill">
+          <span>●</span> <span id="mainStatusText">ปกติ</span>
+        </span>
+      </div>
+      <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">กำลังโหลดข้อมูล...</div>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="metric-card">
+        <div class="metric-icon">❤️</div>
+        <div class="metric-val" id="val-hr" style="color: #ef4444;">—</div>
+        <div class="metric-unit">หัวใจ (BPM)</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-icon">🫁</div>
+        <div class="metric-val" id="val-br" style="color: #0284c7;">—</div>
+        <div class="metric-unit">หายใจ (ครั้ง/น.)</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-icon">🌡️</div>
+        <div class="metric-val" id="val-temp" style="color: #f59e0b;">—</div>
+        <div class="metric-unit">ความร้อน (°C)</div>
+      </div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-header">
+        <div>
+          <div class="chart-title">ชีพจรย้อนหลัง 24 ชั่วโมง</div>
+          <div class="chart-sub">บันทึกเฉลี่ยทุก 1 นาที</div>
+        </div>
+      </div>
+      <div style="position: relative; height: 180px; width: 100%;">
+        <canvas id="trendChart"></canvas>
+      </div>
+      <div class="stats-row">
+        <div class="stats-item">ต่ำสุด: <span id="stat-min">—</span></div>
+        <div class="stats-item">เฉลี่ย: <span id="stat-avg">—</span></div>
+        <div class="stats-item">สูงสุด: <span id="stat-max">—</span></div>
+      </div>
+    </div>
+
+    <div class="action-row">
+      <button type="button" class="btn-action" onclick="loadHistory()">🔄 รีเฟรชกราฟ</button>
+      <form method="post" action="/unbind" style="flex:1; margin:0;" onsubmit="return confirm('ต้องการยกเลิกผูกเตียงนี้ใช่หรือไม่?');">
+        <button type="submit" class="btn-action" style="color:#ef4444; width:100%;">สลับ / เปลี่ยนเตียง</button>
+      </form>
+    </div>
+
+    <div class="footer-note">
+      Quiet Health เป็นระบบเฝ้าระวังเบื้องต้น <strong>ไม่ใช่เครื่องมือแพทย์</strong><br>
+      หากพบผู้ป่วยมีอาการวิกฤต กรุณาติดต่อแพทย์หรือโทรสายด่วนฉุกเฉิน <strong>1669</strong> ทันที
+    </div>
+  </div>
+
+  <script>
+    const BED_ID = ${JSON.stringify(bedId)};
+    const BROKER = ${JSON.stringify(broker)};
+    let chartInstance = null;
+
+    function updateLive(data) {
+      if (!Array.isArray(data)) return;
+      const presence = data[0];
+      const hr = data[2];
+      const br = data[3];
+      const mlxOk = data[5];
+      const tRoi = data[9];
+
+      document.getElementById('val-hr').textContent = hr > 0 ? Math.round(hr) : '—';
+      document.getElementById('val-br').textContent = br > 0 ? Math.round(br) : '—';
+      document.getElementById('val-temp').textContent = mlxOk ? tRoi.toFixed(1) : '—';
+
+      const pill = document.getElementById('mainStatusPill');
+      const text = document.getElementById('mainStatusText');
+      if (presence === 0) {
+        pill.className = 'status-pill status-empty';
+        text.textContent = 'เตียงว่าง';
+      } else {
+        pill.className = 'status-pill status-normal';
+        text.textContent = 'มีคนบนเตียง (ปกติ)';
+      }
+      document.getElementById('lastUpdateText').textContent = 'ข้อมูลสด: ' + new Date().toLocaleTimeString('th-TH');
+    }
+
+    async function loadHistory() {
+      try {
+        const res = await fetch('/api/vitals/history?bed_id=' + encodeURIComponent(BED_ID) + '&hours=24');
+        const data = await res.json();
+        if (!data.ok || !data.history) return;
+        renderChart(data.history);
+      } catch (err) {
+        console.error('History load err:', err);
+      }
+    }
+
+    function renderChart(history) {
+      const labels = [];
+      const hrValues = [];
+      let min = 999, max = 0, sum = 0, count = 0;
+
+      history.forEach(row => {
+        if (row.hr_avg && row.hr_avg > 0) {
+          const d = new Date(row.recorded_at);
+          labels.push(d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0'));
+          hrValues.push(Math.round(row.hr_avg));
+          min = Math.min(min, row.hr_avg);
+          max = Math.max(max, row.hr_avg);
+          sum += row.hr_avg;
+          count++;
+        }
+      });
+
+      if (count > 0) {
+        document.getElementById('stat-min').textContent = Math.round(min) + ' BPM';
+        document.getElementById('stat-avg').textContent = Math.round(sum / count) + ' BPM';
+        document.getElementById('stat-max').textContent = Math.round(max) + ' BPM';
+      }
+
+      const ctx = document.getElementById('trendChart').getContext('2d');
+      if (chartInstance) chartInstance.destroy();
+
+      chartInstance = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels.length ? labels : ['ไม่มีข้อมูล'],
+          datasets: [{
+            label: 'ชีพจรเฉลี่ย (BPM)',
+            data: hrValues.length ? hrValues : [0],
+            borderColor: '#0284c7',
+            backgroundColor: 'rgba(2, 132, 199, 0.08)',
+            borderWidth: 2,
+            pointRadius: labels.length > 50 ? 0 : 2,
+            tension: 0.3,
+            fill: true
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, ticks: { maxTicksLimit: 6, font: { size: 10 } } },
+            y: { grid: { color: '#f1f5f9' }, min: 40, max: 140, ticks: { font: { size: 10 } } }
+          }
+        }
+      });
+    }
+
+    // Connect MQTT if broker available
+    if (typeof mqtt !== 'undefined' && BROKER && BROKER.url) {
+      try {
+        const client = mqtt.connect(BROKER.url, {
+          username: BROKER.username,
+          password: BROKER.password,
+          clientId: 'family-' + Math.random().toString(16).slice(2, 8),
+          clean: true,
+          reconnectPeriod: 3000
+        });
+        client.on('connect', () => {
+          client.subscribe('health/' + BED_ID + '/vitals');
+          client.subscribe('health/' + BED_ID + '/status');
+        });
+        client.on('message', (topic, payload) => {
+          try {
+            const data = JSON.parse(payload.toString());
+            if (topic.endsWith('/vitals')) updateLive(data);
+          } catch (e) {}
+        });
+      } catch (e) {
+        console.warn('MQTT err:', e);
+      }
+    }
+
+    loadHistory();
+    setInterval(loadHistory, 60000);
+  </script>
+</body>
+</html>`;
 }
 
 function msgHtml(msg) {
-  return shell("Quiet Health", `<p>${msg}</p><p><a href="/">กลับ</a></p>`);
+  return shell("Quiet Health", `<p style="font-size:15px;color:#334155">${msg}</p><p><a href="/">กลับหน้าหลัก</a></p>`);
 }

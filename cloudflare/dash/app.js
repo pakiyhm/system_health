@@ -993,6 +993,7 @@ if (typeof mqtt === "undefined") {
     if (patch.vitals) {
       dev.vitals = patch.vitals;
       dev.lastMs = patch.lastMs;
+      recordVitalsSample(bed, dev.vitals, dev.state === "ALERTING");
     }
     if (patch.cfg) {
       dev.cfg = { ...dev.cfg, ...patch.cfg };
@@ -1045,6 +1046,121 @@ async function loadBoards() {
   }
 }
 
+const vitalsBuffers = new Map();
+
+function recordVitalsSample(bed, vitals, isAlert) {
+  if (!vitals) return;
+  let buf = vitalsBuffers.get(bed);
+  if (!buf) {
+    buf = [];
+    vitalsBuffers.set(bed, buf);
+  }
+  buf.push({
+    hr: vitals.heart_rate,
+    br: vitals.breath_rate,
+    temp: vitals.t_roi,
+    presence: vitals.presence,
+    valid: vitals.valid,
+    is_alert: isAlert,
+    time: Date.now()
+  });
+  if (buf.length > 500) {
+    buf.splice(0, buf.length - 300);
+  }
+}
+
+async function flushVitalsAggregates() {
+  const now = new Date().toISOString();
+  for (const [bed, buf] of vitalsBuffers.entries()) {
+    if (!buf || buf.length === 0) continue;
+    const samples = [...buf];
+    vitalsBuffers.set(bed, []);
+
+    const validHrs = samples.map(s => s.hr).filter(h => h != null && h > 0);
+    const validBrs = samples.map(s => s.br).filter(b => b != null && b > 0);
+    const validTemps = samples.map(s => s.temp).filter(t => t != null && t > 0);
+    const presences = samples.map(s => (s.presence != null && s.presence > 0) ? 1 : 0);
+    const anyAlert = samples.some(s => s.is_alert);
+
+    if (validHrs.length === 0 && validBrs.length === 0 && validTemps.length === 0) {
+      continue;
+    }
+
+    const aggregate = {
+      bed_id: bed,
+      recorded_at: now,
+      hr_avg: validHrs.length ? validHrs.reduce((a, b) => a + b, 0) / validHrs.length : null,
+      hr_min: validHrs.length ? Math.min(...validHrs) : null,
+      hr_max: validHrs.length ? Math.max(...validHrs) : null,
+      br_avg: validBrs.length ? validBrs.reduce((a, b) => a + b, 0) / validBrs.length : null,
+      br_min: validBrs.length ? Math.min(...validBrs) : null,
+      br_max: validBrs.length ? Math.max(...validBrs) : null,
+      temp_avg: validTemps.length ? validTemps.reduce((a, b) => a + b, 0) / validTemps.length : null,
+      temp_min: validTemps.length ? Math.min(...validTemps) : null,
+      temp_max: validTemps.length ? Math.max(...validTemps) : null,
+      presence_ratio: presences.length ? presences.reduce((a, b) => a + b, 0) / presences.length : 1.0,
+      is_alert: anyAlert ? 1 : 0
+    };
+
+    fetch("/admin/api/vitals/aggregate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(aggregate)
+    }).catch(err => console.warn("Failed to flush aggregate:", err));
+  }
+}
+
+async function triggerManualAlert() {
+  if (!selectedId) return;
+  const reason = window.prompt("ระบุสาเหตุการแจ้งเตือนฉุกเฉิน (จะส่งเข้า LINE ญาติทันที):", "ผู้ดูแลพบอาการผิดปกติ กรุณาตรวจสอบผู้ป่วย");
+  if (!reason) return;
+  try {
+    const dev = devices.get(selectedId);
+    const hr = dev && dev.vitals ? dev.vitals.heart_rate : 130;
+    const br = dev && dev.vitals ? dev.vitals.breath_rate : 24;
+    const temp = dev && dev.vitals ? dev.vitals.t_roi : 38.5;
+    const res = await fetch("/admin/api/alert/manual", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bed_id: selectedId, reason, hr, br, temp })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      window.alert(`ส่งแจ้งเตือนฉุกเฉินเข้า LINE สำเร็จ (${data.sent} คน)`);
+    } else {
+      window.alert(`ส่งไม่สำเร็จ: ${data.reason || data.error || JSON.stringify(data)}`);
+    }
+  } catch (err) {
+    window.alert(`เกิดข้อผิดพลาด: ${err.message}`);
+  }
+}
+
+async function testLineAlert() {
+  if (!selectedId) return;
+  if (!window.confirm(`ต้องการทดสอบส่งข้อความ LINE ไปยังผู้ที่ผูกเตียง ${selectedId} ใช่หรือไม่?`)) return;
+  try {
+    const res = await fetch("/admin/api/alert/manual", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        bed_id: selectedId,
+        reason: "ทดสอบการส่งสัญญาณแจ้งเตือนจากระบบ Quiet Health (ระบบทำงานปกติ)",
+        hr: 75,
+        br: 16,
+        temp: 36.6
+      })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      window.alert(`ทดสอบส่ง LINE สำเร็จ (${data.sent} คน)`);
+    } else {
+      window.alert(`ส่งไม่สำเร็จ: ${data.reason || data.error || JSON.stringify(data)}`);
+    }
+  } catch (err) {
+    window.alert(`เกิดข้อผิดพลาด: ${err.message}`);
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   addModal = new bootstrap.Modal(document.getElementById("addDeviceModal"));
   calModal = new bootstrap.Modal(document.getElementById("calibrateModal"));
@@ -1054,4 +1170,5 @@ document.addEventListener("DOMContentLoaded", () => {
       paintCard(id);
     }
   }, 1000);
+  setInterval(flushVitalsAggregates, 60000);
 });

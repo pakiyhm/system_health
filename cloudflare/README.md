@@ -41,7 +41,18 @@ npx wrangler secret put MQTT_PASSWORD
 npx wrangler deploy
 ```
 
-Flash the C6 first. Admin opens `/admin`, waits until the id appears from MQTT, then adds it. Family uses `/` with LINE Login only after that add. Set the LINE Official Account Rich Menu to `/` in LINE Manager, not in this repo.
+## Endpoints & Flow
+
+- `/` — **Family Bed View (Rich Menu Destination):**
+  - If not bound: Prompts user to log in with LINE and bind a bed ID (e.g. `bed-01`).
+  - If bound: Displays dedicated live patient monitoring for their bed, live vitals, and a 24-hour trend chart.
+- `/admin` — **Admin Caregiver Dashboard:**
+  - Real-time multi-bed monitor via MQTT WSS.
+  - Controls thresholds, aggregates 1-minute vitals downsampled into D1, and has manual / test LINE alert buttons.
+- `/api/vitals/history?bed_id=bed-01&hours=24` — Returns 24-hour aggregated trend data.
+- `/admin/api/vitals/aggregate` — Ingests 1-minute downsampled vitals into D1.
+- `/admin/api/alert/manual` — Triggers manual/test LINE push alerts from the admin panel.
+- `/alert` — Webhook for edge firmware alerts (only sends pushes on critical threshold breaches; online spam filtered out).
 
 ## Board
 
