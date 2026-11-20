@@ -173,6 +173,7 @@ function redirectLogin(env, targetBed = "") {
   u.searchParams.set("redirect_uri", env.LINE_LOGIN_CALLBACK);
   u.searchParams.set("state", targetBed ? `bind:${targetBed}` : "login");
   u.searchParams.set("scope", "profile openid");
+  u.searchParams.set("bot_prompt", "normal");
   return Response.redirect(u.toString(), 302);
 }
 
