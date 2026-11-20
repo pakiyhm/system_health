@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   user_id TEXT NOT NULL,
   bed_id TEXT NOT NULL,
   created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'approved',
   PRIMARY KEY (user_id, bed_id)
 );
 

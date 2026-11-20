@@ -56,6 +56,18 @@ export default {
       if (request.method === "DELETE" && url.pathname === "/admin/api/subscriptions") {
         return handleDeleteSub(request, env, url);
       }
+      if (request.method === "POST" && url.pathname === "/admin/api/subscriptions/approve") {
+        return handleApproveSub(request, env);
+      }
+      if (request.method === "POST" && url.pathname === "/admin/api/subscriptions/reject") {
+        return handleRejectSub(request, env);
+      }
+      if (request.method === "GET" && url.pathname === "/admin/api/settings/auto-approve") {
+        return handleGetAutoApproveSetting(request, env);
+      }
+      if (request.method === "POST" && url.pathname === "/admin/api/settings/auto-approve") {
+        return handleSetAutoApproveSetting(request, env);
+      }
       if (request.method === "GET" && url.pathname === "/admin/api/line-templates") {
         return handleGetLineTemplates(request, env);
       }
@@ -171,11 +183,14 @@ async function handleFamilyHome(request, env) {
     return page(msgHtml("ยังไม่มีเครื่องในระบบ ให้คนติดตั้งเสียบปลั๊กแล้วกดเพิ่มเครื่องในจอดูแลก่อน"));
   }
   const sub = await env.DB.prepare(
-    "SELECT bed_id FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1"
+    "SELECT bed_id, status FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1"
   )
     .bind(user.user_id)
     .first();
   if (sub && sub.bed_id) {
+    if (sub.status === "pending") {
+      return page(pendingApprovalHtml(user, sub.bed_id));
+    }
     return page(familyBedViewHtml(user, sub.bed_id, env));
   }
   return page(bindHtml(user.display_name, boards));
@@ -242,12 +257,46 @@ async function handleBind(request, env) {
     return page(bindHtml(user.display_name, boards, "ยังไม่พบรหัสนี้ ให้คนดูจอกดเพิ่มเครื่องก่อน แล้วลองใหม่"));
   }
   const now = new Date().toISOString();
+
+  // Check auto-approve setting in DB
+  const autoSetting = await env.DB.prepare(
+    "SELECT value FROM settings WHERE key = 'auto_approve_binding'"
+  ).first();
+
+  // Check if bed already has any approved followers
+  const existingApproved = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM subscriptions WHERE bed_id = ? AND status = 'approved'"
+  ).bind(bed).first();
+
+  // Mode: If auto_approve is turned on in settings, OR if this bed has no one approved yet (First user / Home Caretaker)
+  const isAuto = (autoSetting && autoSetting.value === "1") || (!existingApproved || existingApproved.count === 0);
+  const status = isAuto ? "approved" : "pending";
+
   await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
   await env.DB.prepare(
-    "INSERT INTO subscriptions (user_id, bed_id, created_at) VALUES (?, ?, ?)"
+    "INSERT INTO subscriptions (user_id, bed_id, created_at, status) VALUES (?, ?, ?, ?)"
   )
-    .bind(user.user_id, bed, now)
+    .bind(user.user_id, bed, now, status)
     .run();
+
+  const baseUrl = env.LINE_LOGIN_CALLBACK
+    ? new URL(env.LINE_LOGIN_CALLBACK).origin
+    : "https://quiet-health.pakiyhm.workers.dev";
+
+  if (status === "pending") {
+    await sendLinePush(
+      env,
+      user.user_id,
+      `📥 ได้รับคำขอผูกเตียง [${bed}] แล้ว\n\nระบบกำลังส่งเรื่องให้ผู้ดูแล (Admin) ตรวจสอบและอนุมัติ\nเมื่อได้รับการอนุมัติแล้ว ระบบจะส่งข้อความแจ้งเตือนกลับมาในไลน์นี้ทันทีครับ`
+    );
+  } else {
+    await sendLinePush(
+      env,
+      user.user_id,
+      `✅ คุณได้รับอนุมัติติดตามเตียง [${bed}] เรียบร้อยแล้ว (ผู้ดูแลหลัก)\n\nแตะเมนูใน LINE หรือคลิกลิงก์ด้านล่างเพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/`
+    );
+  }
+
   return Response.redirect(new URL("/", request.url).toString(), 302);
 }
 
@@ -421,6 +470,102 @@ async function handleAddBoard(request, env) {
   return json({ ok: true, bed_id: bed });
 }
 
+async function sendLinePush(env, toUserId, messageText) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !toUserId) return false;
+  try {
+    const res = await fetch("https://api.line.me/v2/bot/message/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: "Bearer " + env.LINE_CHANNEL_ACCESS_TOKEN,
+      },
+      body: JSON.stringify({
+        to: toUserId,
+        messages: [{ type: "text", text: String(messageText).slice(0, 950) }],
+      }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.error("sendLinePush err:", err);
+    return false;
+  }
+}
+
+async function handleApproveSub(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const userId = String(body.user_id || "").trim();
+  const bedId = normalizeBed(body.bed_id);
+  if (!userId || !bedId) {
+    return json({ error: "invalid request" }, 400);
+  }
+
+  await env.DB.prepare(
+    "UPDATE subscriptions SET status = 'approved' WHERE user_id = ? AND bed_id = ?"
+  ).bind(userId, bedId).run();
+
+  const baseUrl = env.LINE_LOGIN_CALLBACK
+    ? new URL(env.LINE_LOGIN_CALLBACK).origin
+    : "https://quiet-health.pakiyhm.workers.dev";
+
+  await sendLinePush(
+    env,
+    userId,
+    `🎉 ผู้ดูแลได้อนุมัติให้คุณติดตามเตียง [${bedId}] เรียบร้อยแล้ว!\n\nแตะเมนูด้านล่างหรือกดลิงก์เพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/`
+  );
+
+  return json({ ok: true, user_id: userId, bed_id: bedId, status: "approved" });
+}
+
+async function handleRejectSub(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const userId = String(body.user_id || "").trim();
+  const bedId = normalizeBed(body.bed_id);
+  if (!userId || !bedId) {
+    return json({ error: "invalid request" }, 400);
+  }
+
+  await env.DB.prepare(
+    "DELETE FROM subscriptions WHERE user_id = ? AND bed_id = ?"
+  ).bind(userId, bedId).run();
+
+  await sendLinePush(
+    env,
+    userId,
+    `❌ ขออภัย ผู้ดูแลไม่อนุมัติคำขอผูกเตียง [${bedId}]\nหากต้องการเลือกเตียงใหม่ สามารถเปิดเมนู LINE OA ได้ตลอดเวลาครับ`
+  );
+
+  return json({ ok: true, user_id: userId, bed_id: bedId });
+}
+
+async function handleGetAutoApproveSetting(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const row = await env.DB.prepare(
+    "SELECT value FROM settings WHERE key = 'auto_approve_binding'"
+  ).first();
+  return json({ auto_approve: row ? row.value === "1" : false });
+}
+
+async function handleSetAutoApproveSetting(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const enabled = body.auto_approve ? "1" : "0";
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value) VALUES ('auto_approve_binding', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).bind(enabled).run();
+  return json({ ok: true, auto_approve: enabled === "1" });
+}
+
 async function handleDeleteSub(request, env, url) {
   if (!(await isAdmin(request, env))) {
     return json({ error: "unauthorized" }, 401);
@@ -484,7 +629,7 @@ async function listBoards(env) {
 
 async function listPeople(env) {
   const rows = await env.DB.prepare(
-    `SELECT u.user_id, u.display_name, s.bed_id
+    `SELECT u.user_id, u.display_name, u.picture_url, s.bed_id, s.status, s.created_at
      FROM subscriptions s
      JOIN users u ON u.user_id = s.user_id
      ORDER BY s.created_at DESC`
@@ -762,7 +907,7 @@ async function dispatchLineAlert(payload, env) {
 }
 
 async function targetsForBed(env, bedId) {
-  const people = await env.DB.prepare("SELECT user_id FROM subscriptions WHERE bed_id = ?")
+  const people = await env.DB.prepare("SELECT user_id FROM subscriptions WHERE bed_id = ? AND status = 'approved'")
     .bind(bedId)
     .all();
   return [...new Set((people.results || []).map((row) => row.user_id))];
@@ -891,6 +1036,137 @@ function bindHtml(name, boards, error) {
   );
 }
 
+function pendingApprovalHtml(user, bedId) {
+  return `<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>รอการอนุมัติเตียง ${escapeHtml(bedId)} — Quiet Health</title>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card-bg: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --primary: #0284c7;
+      --warning: #f59e0b;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: "Noto Sans Thai", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 20px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 32px 24px;
+      max-width: 420px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 10px 25px -5px rgba(0,0,0,0.05);
+    }
+    .user-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: #e0f2fe;
+      color: #0369a1;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 20px;
+    }
+    .user-pill img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; }
+    .icon-badge {
+      width: 68px;
+      height: 68px;
+      background: #fffbeb;
+      border: 2px solid #fef3c7;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+      margin: 0 auto 16px;
+    }
+    h2 { font-size: 20px; font-weight: 700; margin: 0 0 8px; color: var(--text); }
+    .bed-tag {
+      display: inline-block;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--primary);
+      background: #f0f9ff;
+      border: 1px solid #bae6fd;
+      padding: 4px 16px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+    p { font-size: 14px; color: var(--muted); line-height: 1.6; margin: 0 0 24px; }
+    .btn-row { display: flex; flex-direction: column; gap: 10px; }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 12px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+      text-decoration: none;
+      box-sizing: border-box;
+    }
+    .btn-refresh { background: var(--primary); color: #fff; }
+    .btn-refresh:hover { background: #0369a1; }
+    .btn-cancel { background: transparent; color: #ef4444; border: 1px solid #fecaca; }
+    .btn-cancel:hover { background: #fef2f2; }
+    .footer { font-size: 11px; color: #94a3b8; margin-top: 24px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="user-pill">
+      ${user.picture_url ? `<img src="${escapeHtml(user.picture_url)}">` : ""}
+      <span>${escapeHtml(user.display_name || "ผู้ใช้ไลน์")}</span>
+    </div>
+
+    <div class="icon-badge">⏳</div>
+    <h2>รอผู้ดูแล (Admin) อนุมัติ</h2>
+    <div><span class="bed-tag">เตียง: ${escapeHtml(bedId)}</span></div>
+
+    <p>
+      ระบบได้ส่งคำขอติดตามเตียงไปยังผู้ดูแลเรียบร้อยแล้ว<br>
+      เพื่อความปลอดภัยและความเป็นส่วนตัวของผู้ป่วย กรุณารอผู้ดูแลตรวจสอบและอนุมัติ<br><br>
+      <strong>เมื่อได้รับการอนุมัติแล้ว ระบบจะส่งข้อความแจ้งเตือนเข้าทาง LINE OA ทันทีครับ</strong>
+    </p>
+
+    <div class="btn-row">
+      <button type="button" class="btn btn-refresh" onclick="location.reload()">🔄 ตรวจสอบสถานะอีกครั้ง</button>
+      <form method="post" action="/unbind" style="margin:0;" onsubmit="return confirm('ต้องการยกเลิกคำขอผูกเตียงนี้ใช่หรือไม่?');">
+        <button type="submit" class="btn btn-cancel">ยกเลิกคำขอ / เปลี่ยนเตียง</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="footer">
+    Quiet Health — ระบบเฝ้าระวังเบื้องต้น ไม่ใช่เครื่องมือแพทย์ (ฉุกเฉินโทร 1669)
+  </div>
+</body>
+</html>`;
+}
+
 function familyBedViewHtml(user, bedId, env) {
   const broker = {
     url: env.MQTT_WSS_URL || "",
@@ -951,9 +1227,17 @@ function familyBedViewHtml(user, bedId, env) {
       width: 8px;
       height: 8px;
       border-radius: 50%;
+      transition: all 0.3s;
+    }
+    .live-dot.dot-online {
       background: var(--success);
       box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
       animation: pulse 2s infinite;
+    }
+    .live-dot.dot-offline {
+      background: #94a3b8;
+      box-shadow: none;
+      animation: none;
     }
     @keyframes pulse {
       0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
@@ -964,26 +1248,54 @@ function familyBedViewHtml(user, bedId, env) {
       background: var(--card-bg);
       border: 1px solid var(--border);
       border-radius: 20px;
-      padding: 20px;
+      padding: 22px 16px;
       margin-bottom: 16px;
       box-shadow: 0 4px 6px -1px rgba(0,0,0,0.03);
       text-align: center;
     }
-    .hero-title { font-size: 14px; color: var(--muted); margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .hero-title { font-size: 13px; color: var(--muted); margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
     .bed-badge {
       display: inline-block;
       font-size: 26px;
       font-weight: 700;
       color: var(--primary);
-      margin-bottom: 10px;
+      margin-bottom: 8px;
+    }
+    .occupancy-box {
+      margin: 10px 0 12px;
+    }
+    .occupancy-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 20px;
+      border-radius: 999px;
+      font-size: 15px;
+      font-weight: 700;
+      transition: all 0.3s;
+    }
+    .occ-occupied {
+      background: #ecfdf5;
+      color: #065f46;
+      border: 1.5px solid #a7f3d0;
+    }
+    .occ-empty {
+      background: #f1f5f9;
+      color: #475569;
+      border: 1.5px solid #cbd5e1;
+    }
+    .occ-offline {
+      background: #f8fafc;
+      color: #94a3b8;
+      border: 1.5px dashed #cbd5e1;
     }
     .status-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 6px 16px;
+      padding: 4px 14px;
       border-radius: 999px;
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 600;
       background: #f1f5f9;
       color: var(--muted);
@@ -1077,20 +1389,28 @@ function familyBedViewHtml(user, bedId, env) {
         <span>${escapeHtml(user.display_name || "ผู้ดูแล")}</span>
       </div>
       <div style="font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px;">
-        <span class="live-dot" id="liveDot"></span>
-        <span id="liveStatusText">ดูสด</span>
+        <span class="live-dot dot-offline" id="liveDot"></span>
+        <span id="liveStatusText">รอเชื่อมต่อ...</span>
       </div>
     </div>
 
     <div class="hero-card">
       <div class="hero-title">สถานะเตียงปัจจุบัน</div>
       <div class="bed-badge">${escapeHtml(bedId)}</div>
+      
+      <div class="occupancy-box">
+        <div id="occupancyBadge" class="occupancy-pill occ-offline">
+          <span id="occupancyIcon">⚪</span>
+          <span id="occupancyText">ไม่มีสัญญาณ (เครื่องออฟไลน์)</span>
+        </div>
+      </div>
+
       <div>
-        <span class="status-pill status-normal" id="mainStatusPill">
-          <span>●</span> <span id="mainStatusText">ปกติ</span>
+        <span class="status-pill status-empty" id="mainStatusPill">
+          <span>●</span> <span id="mainStatusText">รอสัญญาณจากเครื่อง...</span>
         </span>
       </div>
-      <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">กำลังโหลดข้อมูล...</div>
+      <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">ยังไม่ได้รับสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊ก/WiFi)</div>
     </div>
 
     <div class="metrics-grid">
@@ -1145,30 +1465,79 @@ function familyBedViewHtml(user, bedId, env) {
     const BED_ID = ${JSON.stringify(bedId)};
     const BROKER = ${JSON.stringify(broker)};
     let chartInstance = null;
+    let lastPacketTime = 0;
+
+    function setOffline(msg) {
+      document.getElementById('liveDot').className = 'live-dot dot-offline';
+      document.getElementById('liveStatusText').textContent = 'ออฟไลน์';
+
+      const occBadge = document.getElementById('occupancyBadge');
+      occBadge.className = 'occupancy-pill occ-offline';
+      document.getElementById('occupancyIcon').textContent = '⚪';
+      document.getElementById('occupancyText').textContent = 'ไม่มีสัญญาณ (เครื่องออฟไลน์)';
+
+      const pill = document.getElementById('mainStatusPill');
+      pill.className = 'status-pill status-empty';
+      document.getElementById('mainStatusText').textContent = 'ขาดการติดต่อ';
+
+      document.getElementById('val-hr').textContent = '—';
+      document.getElementById('val-br').textContent = '—';
+      document.getElementById('val-temp').textContent = '—';
+      document.getElementById('lastUpdateText').textContent = msg || 'ไม่พบสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊กหรือ Wi-Fi)';
+    }
 
     function updateLive(data) {
       if (!Array.isArray(data)) return;
+      lastPacketTime = Date.now();
+
       const presence = data[0];
       const hr = data[2];
       const br = data[3];
       const mlxOk = data[5];
       const tRoi = data[9];
 
-      document.getElementById('val-hr').textContent = hr > 0 ? Math.round(hr) : '—';
-      document.getElementById('val-br').textContent = br > 0 ? Math.round(br) : '—';
-      document.getElementById('val-temp').textContent = mlxOk ? tRoi.toFixed(1) : '—';
+      document.getElementById('liveDot').className = 'live-dot dot-online';
+      document.getElementById('liveStatusText').textContent = 'สด (ออนไลน์)';
+
+      const occBadge = document.getElementById('occupancyBadge');
+      const occIcon = document.getElementById('occupancyIcon');
+      const occText = document.getElementById('occupancyText');
 
       const pill = document.getElementById('mainStatusPill');
       const text = document.getElementById('mainStatusText');
+
       if (presence === 0) {
+        occBadge.className = 'occupancy-pill occ-empty';
+        occIcon.textContent = '🛏️';
+        occText.textContent = 'เตียงว่าง (ไม่มีคนอยู่)';
+
         pill.className = 'status-pill status-empty';
         text.textContent = 'เตียงว่าง';
+
+        document.getElementById('val-hr').textContent = '—';
+        document.getElementById('val-br').textContent = '—';
       } else {
+        occBadge.className = 'occupancy-pill occ-occupied';
+        occIcon.textContent = '🛌';
+        occText.textContent = 'มีคนอยู่บนเตียง';
+
         pill.className = 'status-pill status-normal';
-        text.textContent = 'มีคนบนเตียง (ปกติ)';
+        text.textContent = 'สัญญาณปกติ';
+
+        document.getElementById('val-hr').textContent = hr > 0 ? Math.round(hr) : 'กำลังจับชีพจร...';
+        document.getElementById('val-br').textContent = br > 0 ? Math.round(br) : 'กำลังจับจังหวะ...';
       }
+
+      document.getElementById('val-temp').textContent = mlxOk && tRoi > 0 ? tRoi.toFixed(1) : '—';
       document.getElementById('lastUpdateText').textContent = 'ข้อมูลสด: ' + new Date().toLocaleTimeString('th-TH');
     }
+
+    // Watchdog check every 2 seconds
+    setInterval(() => {
+      if (lastPacketTime > 0 && (Date.now() - lastPacketTime > 8000)) {
+        setOffline('ขาดสัญญาณจากเครื่องเกิน 8 วินาที (ออฟไลน์)');
+      }
+    }, 2000);
 
     async function loadHistory() {
       try {

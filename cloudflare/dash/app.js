@@ -66,7 +66,7 @@ function thaiTime(ms) {
 
 function namesForBed(id) {
   return people
-    .filter((row) => safeId(row.bed_id) === id)
+    .filter((row) => safeId(row.bed_id) === id && row.status !== "pending")
     .map((row) => row.display_name || row.user_id || "ผู้ใช้ไลน์");
 }
 
@@ -722,19 +722,98 @@ function peopleRowsHtml(id) {
   if (!rows.length) {
     return `<div class="card-recipients-empty">ยังไม่มีใครผูกไลน์</div>`;
   }
-  return `<div class="people-list">${rows
-    .map((row) => {
-      const uid = /^[A-Za-z0-9]{10,64}$/.test(row.user_id || "") ? row.user_id : "";
-      if (!uid) {
-        return "";
-      }
-      const name = escapeText(row.display_name || row.user_id || "ผู้ใช้ไลน์");
-      return `<div class="people-row">
-        <strong>${name}</strong>
-        <button type="button" class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); removePerson('${uid}','${id}')">ลบ</button>
-      </div>`;
-    })
-    .join("")}</div>`;
+  const pendingRows = rows.filter((row) => row.status === "pending");
+  const approvedRows = rows.filter((row) => row.status !== "pending");
+
+  let html = "";
+  if (pendingRows.length > 0) {
+    html += `<div class="pending-approvals-box mb-3" style="background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:12px;">
+      <div style="font-weight:700;color:#b45309;font-size:13px;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+        <span>⏳ คำขอรออนุมัติ (${pendingRows.length})</span>
+      </div>
+      <div class="people-list">
+        ${pendingRows.map((row) => {
+          const uid = row.user_id;
+          const name = escapeText(row.display_name || row.user_id || "ผู้ใช้ไลน์");
+          const pic = row.picture_url ? `<img src="${escapeText(row.picture_url)}" style="width:24px;height:24px;border-radius:50%;object-fit:cover;">` : "";
+          return `<div class="people-row" style="background:#fff;padding:8px 10px;border-radius:8px;border:1px solid #fde68a;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              ${pic}
+              <strong>${name}</strong>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-sm btn-success" style="padding:2px 10px;font-size:12px;" onclick="event.stopPropagation(); approvePerson('${uid}','${id}')">อนุมัติ</button>
+              <button type="button" class="btn btn-sm btn-outline-danger" style="padding:2px 8px;font-size:12px;" onclick="event.stopPropagation(); rejectPerson('${uid}','${id}')">ปฏิเสธ</button>
+            </div>
+          </div>`;
+        }).join("")}
+      </div>
+    </div>`;
+  }
+
+  if (approvedRows.length > 0) {
+    html += `<div style="font-size:12px;font-weight:600;color:#64748b;margin-bottom:6px;">ผู้ติดตามที่อนุมัติแล้ว (${approvedRows.length}):</div>`;
+    html += `<div class="people-list">${approvedRows
+      .map((row) => {
+        const uid = /^[A-Za-z0-9]{10,64}$/.test(row.user_id || "") ? row.user_id : "";
+        if (!uid) return "";
+        const name = escapeText(row.display_name || row.user_id || "ผู้ใช้ไลน์");
+        const pic = row.picture_url ? `<img src="${escapeText(row.picture_url)}" style="width:22px;height:22px;border-radius:50%;object-fit:cover;">` : "";
+        return `<div class="people-row" style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            ${pic}
+            <strong>${name}</strong>
+          </div>
+          <button type="button" class="btn btn-sm btn-outline-danger" style="padding:2px 8px;font-size:12px;" onclick="event.stopPropagation(); removePerson('${uid}','${id}')">ลบ</button>
+        </div>`;
+      })
+      .join("")}</div>`;
+  } else if (!pendingRows.length) {
+    html += `<div class="card-recipients-empty">ยังไม่มีใครผูกไลน์</div>`;
+  }
+
+  return html;
+}
+
+async function approvePerson(userId, bedId) {
+  try {
+    const res = await fetch("/admin/api/subscriptions/approve", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_id: userId, bed_id: bedId }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      window.alert("อนุมัติไม่สำเร็จ: " + (data.error || res.status));
+      return;
+    }
+    const found = people.find((p) => p.user_id === userId && p.bed_id === bedId);
+    if (found) found.status = "approved";
+    renderPeople();
+    window.alert("อนุมัติสำเร็จ และส่งข้อความแจ้งเตือนเข้า LINE ให้ผู้ใช้แล้ว");
+  } catch (err) {
+    window.alert("เกิดข้อผิดพลาด: " + err.message);
+  }
+}
+
+async function rejectPerson(userId, bedId) {
+  if (!confirm("ต้องการปฏิเสธคำขอนี้ใช่หรือไม่? ระบบจะลบคำขอและแจ้งเตือนเข้า LINE")) return;
+  try {
+    const res = await fetch("/admin/api/subscriptions/reject", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_id: userId, bed_id: bedId }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      window.alert("ปฏิเสธไม่สำเร็จ: " + (data.error || res.status));
+      return;
+    }
+    people = people.filter((p) => !(p.user_id === userId && p.bed_id === bedId));
+    renderPeople();
+  } catch (err) {
+    window.alert("เกิดข้อผิดพลาด: " + err.message);
+  }
 }
 
 function renderPeople() {
