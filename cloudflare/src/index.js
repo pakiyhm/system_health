@@ -202,6 +202,18 @@ async function ensureSchema(env) {
         is_abnormal INTEGER NOT NULL DEFAULT 0
       )`
     ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS bed_fsm (
+        bed_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'NORMAL',
+        abnormal_count INTEGER NOT NULL DEFAULT 0,
+        entered_ms INTEGER NOT NULL DEFAULT 0,
+        last_line_ms INTEGER NOT NULL DEFAULT 0,
+        line_n INTEGER NOT NULL DEFAULT 0,
+        last_reasons TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    ).run();
     schemaChecked = true;
   } catch (err) {
     console.error("ensureSchema error:", err);
@@ -2427,7 +2439,123 @@ async function handlePostBedLive(request, env) {
     }
   }
 
-  return json({ ok: true, bed_id: bedId, status: entry.status });
+  // --- Centralized Cloudflare Brain: Server-Side FSM Evaluation & LINE Dispatch ---
+  let cloudFsmResult = null;
+  if (status === "online" && Array.isArray(vitals) && vitals.length >= 10) {
+    try {
+      const presence = Number(vitals[0]);
+      const hr = Number(vitals[2]);
+      const br = Number(vitals[3]);
+      const temp = Number(vitals[9]);
+      const valid = Number(vitals[4] != null ? vitals[4] : 1);
+
+      const cfg = await getBedConfig(env, bedId);
+      const reasons = [];
+      if (presence > 0 && valid > 0) {
+        if (hr > 0 && hr < cfg.hr_min) reasons.push(`HR_LOW (${Math.round(hr)} < ${cfg.hr_min})`);
+        if (hr > 0 && hr > cfg.hr_max) reasons.push(`HR_HIGH (${Math.round(hr)} > ${cfg.hr_max})`);
+        if (temp > 0 && temp < cfg.temp_min) reasons.push(`TEMP_LOW (${temp.toFixed(1)} < ${cfg.temp_min})`);
+        if (temp > 0 && temp > cfg.temp_max) reasons.push(`TEMP_HIGH (${temp.toFixed(1)} > ${cfg.temp_max})`);
+        if (br > 0 && br < cfg.breath_min) reasons.push(`BR_LOW (${Math.round(br)} < ${cfg.breath_min})`);
+        if (br > 0 && br > cfg.breath_max) reasons.push(`BR_HIGH (${Math.round(br)} > ${cfg.breath_max})`);
+      }
+      const isAbnormal = reasons.length > 0;
+
+      let fsm = await env.DB.prepare(
+        "SELECT state, abnormal_count, entered_ms, last_line_ms, line_n, last_reasons FROM bed_fsm WHERE bed_id = ?"
+      ).bind(bedId).first();
+
+      if (!fsm) {
+        fsm = { state: "NORMAL", abnormal_count: 0, entered_ms: 0, last_line_ms: 0, line_n: 0, last_reasons: "" };
+      }
+
+      let nextState = fsm.state || "NORMAL";
+      let nextCount = fsm.abnormal_count || 0;
+      let nextEntered = Number(fsm.entered_ms) || 0;
+      let nextLastLine = Number(fsm.last_line_ms) || 0;
+      let nextLineN = Number(fsm.line_n) || 0;
+      let nextReasons = isAbnormal ? reasons.join(", ") : (fsm.last_reasons || "");
+      let action = null; // 'ENTER' | 'REPEAT' | 'RECOVER'
+
+      if (isAbnormal) {
+        if (fsm.state === "NORMAL") {
+          nextState = "PENDING";
+          nextCount = 1;
+          nextEntered = now;
+        } else if (fsm.state === "PENDING") {
+          nextCount = (Number(fsm.abnormal_count) || 0) + 1;
+          const elapsedSec = Math.round((now - (Number(fsm.entered_ms) || now)) / 1000);
+          const verifyCount = Number(cfg.verify_count) || 5;
+          const verifySec = Number(cfg.verify_sec) || 10;
+          if (nextCount >= verifyCount || elapsedSec >= verifySec) {
+            nextState = "ALERTING";
+            nextLastLine = now;
+            nextLineN = 1;
+            action = "ENTER";
+          }
+        } else if (fsm.state === "ALERTING") {
+          const elapsedRepeat = Math.round((now - (Number(fsm.last_line_ms) || now)) / 1000);
+          const repeatSec = Number(cfg.line_repeat_sec) || 60;
+          if (repeatSec > 0 && elapsedRepeat >= repeatSec) {
+            nextLastLine = now;
+            nextLineN = (Number(fsm.line_n) || 1) + 1;
+            action = "REPEAT";
+          }
+        }
+      } else {
+        if (fsm.state === "ALERTING") {
+          nextState = "NORMAL";
+          nextCount = 0;
+          action = "RECOVER";
+        } else if (fsm.state === "PENDING") {
+          nextState = "NORMAL";
+          nextCount = 0;
+        }
+      }
+
+      await env.DB.prepare(
+        `INSERT INTO bed_fsm (bed_id, state, abnormal_count, entered_ms, last_line_ms, line_n, last_reasons, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(bed_id) DO UPDATE SET
+           state = excluded.state,
+           abnormal_count = excluded.abnormal_count,
+           entered_ms = excluded.entered_ms,
+           last_line_ms = excluded.last_line_ms,
+           line_n = excluded.line_n,
+           last_reasons = excluded.last_reasons,
+           updated_at = excluded.updated_at`
+      ).bind(bedId, nextState, nextCount, nextEntered, nextLastLine, nextLineN, nextReasons, now).run();
+
+      cloudFsmResult = {
+        state: nextState,
+        count: nextCount,
+        reasons: nextReasons,
+        action: action
+      };
+
+      if (action) {
+        const alertPayload = {
+          device_id: bedId,
+          event: action,
+          state: nextState,
+          hr: hr,
+          br: br,
+          temp: temp,
+          count: nextCount,
+          line_n: nextLineN,
+          reasons: nextReasons
+        };
+        // Cloudflare executes LINE alert dispatch directly
+        await dispatchLineAlert(alertPayload, env).catch((err) => {
+          console.error("Cloud FSM LINE dispatch err:", err);
+        });
+      }
+    } catch (err) {
+      console.error("Cloud FSM eval err:", err);
+    }
+  }
+
+  return json({ ok: true, bed_id: bedId, status: entry.status, fsm: cloudFsmResult });
 }
 
 async function handleGetBedLive(request, env, url) {
@@ -3124,130 +3252,43 @@ function simulatorPageHtml(broker, cfg, alertKey) {
             log("⚠️ มีแท็บจำลองบอร์ดอื่นทำงานอยู่ แท็บนี้จึงหยุดส่งเพื่อไม่ให้ตัวเลขสวิง", "warn");
             updateInstanceUI();
           }
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (data && data.fsm) {
+          updateCloudFsmUI(data.fsm, hr, temp, br);
         }
       }).catch(() => {});
 
       log(\`TX vitals -> [pr:\${presence}, hr:\${hr}, br:\${br}, temp:\${temp}°C, dist:\${dist}cm]\` + (mqttClient && mqttClient.connected ? " (MQTT+Edge)" : " (Edge Sync)"), "tx");
-
-      // 2. FSM Logic
-      stepFsm(hr, temp, br, presence);
     }
 
-    function stepFsm(hr, temp, br, presence) {
-      const hrMin = Number(TH.hr_min) || 45;
-      const hrMax = Number(TH.hr_max) || 120;
-      const tempMin = Number(TH.temp_min) || 28.0;
-      const tempMax = Number(TH.temp_max) || 38.5;
-      const brMin = Number(TH.breath_min) || 8;
-      const brMax = Number(TH.breath_max) || 28;
-      const verifyCount = Number(TH.verify_count) || 5;
-      const verifySec = Number(TH.verify_sec) || 10;
-      const repeatSec = Number(TH.line_repeat_sec) || 60;
-
-      const reasons = [];
-      if (presence === 1) {
-        if (hr > 0 && hr < hrMin) reasons.push(\`HR_LOW (\${hr} < \${hrMin})\`);
-        if (hr > 0 && hr > hrMax) reasons.push(\`HR_HIGH (\${hr} > \${hrMax})\`);
-        if (temp > 0 && temp < tempMin) reasons.push(\`TEMP_LOW (\${temp} < \${tempMin})\`);
-        if (temp > 0 && temp > tempMax) reasons.push(\`TEMP_HIGH (\${temp} > \${tempMax})\`);
-        if (br > 0 && br < brMin) reasons.push(\`BR_LOW (\${br} < \${brMin})\`);
-        if (br > 0 && br > brMax) reasons.push(\`BR_HIGH (\${br} > \${brMax})\`);
-      }
-
-      const trigger = reasons.length > 0;
-      const deltaNotice = document.getElementById("deltaNotice");
+    function updateCloudFsmUI(fsm, hr, temp, br) {
+      if (!fsm) return;
       const badgeFsm = document.getElementById("badgeFsm");
+      const deltaNotice = document.getElementById("deltaNotice");
 
-      if (trigger) {
-        lastReasons = reasons.join(", ");
-        if (fsmState === "NORMAL") {
-          fsmState = "PENDING";
-          abnormalCount = 1;
-          enteredMs = Date.now();
-          badgeFsm.className = "badge bg-warning text-dark badge-fsm";
-          badgeFsm.textContent = \`ST_PENDING (1/\${verifyCount})\`;
-          deltaNotice.innerHTML = \`<span class="text-warning fw-bold">⚠️ พบค่าผิดเกณฑ์: \${lastReasons} (ตรวจซ้ำ 1/\${verifyCount})</span>\`;
-          log(\`[FSM] ST_NORMAL -> ST_PENDING (n=1) |\${lastReasons}\`, "warn");
-        } else if (fsmState === "PENDING") {
-          abnormalCount++;
-          const elapsedSec = Math.round((Date.now() - enteredMs) / 1000);
-          badgeFsm.className = "badge bg-warning text-dark badge-fsm";
-          badgeFsm.textContent = \`ST_PENDING (\${abnormalCount}/\${verifyCount})\`;
-          deltaNotice.innerHTML = \`<span class="text-warning fw-bold">⚠️ ตรวจซ้ำต่อเนื่อง: \${lastReasons} (\${abnormalCount}/\${verifyCount} ครั้ง, \${elapsedSec}s)</span>\`;
-          log(\`[FSM] ST_PENDING n=\${abnormalCount}/\${verifyCount} (\${elapsedSec}s) |\${lastReasons}\`, "warn");
-
-          if (abnormalCount >= verifyCount || elapsedSec >= verifySec) {
-            fsmState = "ALERTING";
-            lastLineMs = Date.now();
-            badgeFsm.className = "badge bg-danger badge-fsm animate-pulse";
-            badgeFsm.textContent = "🚨 ST_ALERTING";
-            deltaNotice.innerHTML = \`<span class="badge bg-danger p-2 fs-6">🚨 ส่งแจ้งเตือนฉุกเฉินเข้า LINE เรียบร้อย! (\${lastReasons})</span>\`;
-            log(\`[FSM] 🚨 ST_PENDING -> ST_ALERTING (n=\${abnormalCount}) -> DISPATCHING LINE ALERT!\`, "alert");
-            sendLineAlert("ENTER", lastReasons, hr, temp, br, abnormalCount);
-          }
-        } else if (fsmState === "ALERTING") {
-          const elapsedRepeat = Math.round((Date.now() - lastLineMs) / 1000);
-          deltaNotice.innerHTML = \`<span class="text-danger fw-bold">🚨 กำลังแจ้งเตือน ALERTING | ส่งไลน์ซ้ำในอีก \${Math.max(0, repeatSec - elapsedRepeat)} วิ</span>\`;
-          if (elapsedRepeat >= repeatSec) {
-            lastLineMs = Date.now();
-            log(\`[FSM] 🔁 Repeating LINE alert (every \${repeatSec}s)\`, "alert");
-            sendLineAlert("REPEAT", lastReasons, hr, temp, br, abnormalCount);
-          }
+      if (fsm.state === "NORMAL") {
+        badgeFsm.className = "badge bg-success badge-fsm";
+        badgeFsm.textContent = "ST_NORMAL";
+        deltaNotice.innerHTML = \`<span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่าอยู่ในเกณฑ์ปกติ (ST_NORMAL) | ชีพจร: \${hr} BPM, อุณหภูมิ: \${temp}°C [Cloudflare ควบคุม]</span>\`;
+        if (fsm.action === "RECOVER") {
+          log("[Cloudflare Brain] ✅ ค่าฟื้นตัวปกติ: Cloudflare สั่งส่ง RECOVER แจ้งเตือนเข้า LINE เรียบร้อย", "tx");
         }
-      } else {
-        // Values are within normal thresholds
-        if (fsmState === "ALERTING") {
-          fsmState = "NORMAL";
-          abnormalCount = 0;
-          badgeFsm.className = "badge bg-success badge-fsm";
-          badgeFsm.textContent = "ST_NORMAL";
-          deltaNotice.innerHTML = \`<span class="text-success fw-bold">✅ ค่าฟื้นตัวกลับมาอยู่ในเกณฑ์ปกติแล้ว: ส่งข้อความฟื้นตัวเข้า LINE เรียบร้อย</span>\`;
-          log(\`[FSM] ✅ Value recovered! ST_ALERTING -> ST_NORMAL -> DISPATCHING RECOVER TO LINE\`, "tx");
-          sendLineAlert("RECOVER", "ค่ากลับมาเป็นปกติแล้ว", hr, temp, br, 0);
-        } else if (fsmState === "PENDING") {
-          fsmState = "NORMAL";
-          abnormalCount = 0;
-          badgeFsm.className = "badge bg-success badge-fsm";
-          badgeFsm.textContent = "ST_NORMAL";
-          deltaNotice.innerHTML = \`<span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่ากลับมาปกติ (ST_NORMAL)</span>\`;
-          log("[FSM] Reading normalized before reaching threshold. Reset to ST_NORMAL", "info");
-        } else {
-          badgeFsm.className = "badge bg-success badge-fsm";
-          badgeFsm.textContent = "ST_NORMAL";
-          deltaNotice.innerHTML = \`<span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่าอยู่ในเกณฑ์ปกติ (ST_NORMAL) | ชีพจร: \${hr} BPM, อุณหภูมิ: \${temp}°C</span>\`;
+      } else if (fsm.state === "PENDING") {
+        badgeFsm.className = "badge bg-warning text-dark badge-fsm";
+        badgeFsm.textContent = \`ST_PENDING (\${fsm.count}/\${TH.verify_count || 5})\`;
+        deltaNotice.innerHTML = \`<span class="text-warning fw-bold">⚠️ Cloudflare ตรวจซ้ำ: \${fsm.reasons} (\${fsm.count}/\${TH.verify_count || 5} ครั้ง)</span>\`;
+        log(\`[Cloudflare Brain] ⏳ ST_PENDING n=\${fsm.count} | \${fsm.reasons}\`, "warn");
+      } else if (fsm.state === "ALERTING") {
+        badgeFsm.className = "badge bg-danger badge-fsm animate-pulse";
+        badgeFsm.textContent = "🚨 ST_ALERTING";
+        deltaNotice.innerHTML = \`<span class="badge bg-danger p-2 fs-6">🚨 Cloudflare ตรวจพบหลุดเกณฑ์ ส่งแจ้งเตือนฉุกเฉินเข้า LINE เรียบร้อย! (\${fsm.reasons})</span>\`;
+        if (fsm.action === "ENTER") {
+          log(\`[Cloudflare Brain] 🚨 ST_ALERTING -> Cloudflare ตัดสินใจส่ง LINE Alert สำเร็จ! (\${fsm.reasons})\`, "alert");
+        } else if (fsm.action === "REPEAT") {
+          log(\`[Cloudflare Brain] 🔁 Repeating LINE alert ส่งซ้ำโดย Cloudflare (\${fsm.reasons})\`, "alert");
         }
-      }
-    }
-
-    async function sendLineAlert(event, reasons, hr, temp, br, count) {
-      const payload = {
-        device_id: DEVICE_ID,
-        event: event,
-        state: event === "RECOVER" ? "NORMAL" : "ALERTING",
-        reasons: reasons,
-        hr: hr,
-        temp: temp,
-        br: br,
-        count: count
-      };
-
-      try {
-        const res = await fetch("/alert", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-alert-key": ALERT_KEY
-          },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        log(\`[HTTP HOOK] POST /alert response: \${JSON.stringify(data)}\`, "alert");
-      } catch (err) {
-        log(\`[HTTP HOOK] POST /alert failed: \${err.message}\`, "warn");
-      }
-
-      if (mqttClient && mqttClient.connected) {
-        mqttClient.publish("health/" + DEVICE_ID + "/alert", JSON.stringify(payload));
       }
     }
 

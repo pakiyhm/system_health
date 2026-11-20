@@ -79,5 +79,18 @@ CREATE TABLE IF NOT EXISTS bed_live (
   bed_id TEXT PRIMARY KEY,
   status TEXT NOT NULL DEFAULT 'offline',
   vitals TEXT NOT NULL DEFAULT '',
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  sender_id TEXT NOT NULL DEFAULT '',
+  is_abnormal INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bed_fsm (
+  bed_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'NORMAL',
+  abnormal_count INTEGER NOT NULL DEFAULT 0,
+  entered_ms INTEGER NOT NULL DEFAULT 0,
+  last_line_ms INTEGER NOT NULL DEFAULT 0,
+  line_n INTEGER NOT NULL DEFAULT 0,
+  last_reasons TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
