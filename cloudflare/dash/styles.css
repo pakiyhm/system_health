@@ -654,6 +654,12 @@ body {
     color: #991b1b;
 }
 
+[data-theme="dark"] .event-item.event-alert {
+    background: rgba(239, 68, 68, 0.15);
+    color: #fca5a5;
+    border-left-color: #ef4444;
+}
+
 .event-item.event-resolved {
     background: #f0fdf4;
     border-left: 4px solid #10b981;
@@ -663,12 +669,24 @@ body {
     color: #166534;
 }
 
+[data-theme="dark"] .event-item.event-resolved {
+    background: rgba(16, 185, 129, 0.15);
+    color: #86efac;
+    border-left-color: #10b981;
+}
+
 .event-item.event-minute {
     background: #f8fafc;
     border-left: 4px solid #cbd5e1;
     border-radius: 8px;
     padding: 8px 12px;
     margin-bottom: 6px;
+}
+
+[data-theme="dark"] .event-item.event-minute {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    border-left-color: #475569;
 }
 
 .event-item:last-child {

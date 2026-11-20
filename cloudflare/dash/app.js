@@ -520,6 +520,8 @@ function currentConfig(id, extra) {
   const dev = devices.get(id);
   const c = { ...defaults, ...(dev && dev.cfg), ...extra };
   return {
+    bed_id: id,
+    device_id: id,
     enabled: 1,
     hr_min: Number(c.hr_min),
     hr_max: Number(c.hr_max),
@@ -545,11 +547,16 @@ async function publishConfig(id, extra) {
   const dev = ensureCard(id);
   dev.cfg = { ...dev.cfg, ...cfg };
   try {
-    await fetch("/admin/api/bed/config", {
+    const res = await fetch("/admin/api/bed/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(cfg),
     });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) {
+      console.error("Save config D1 failed:", d);
+      window.alert("บันทึกฐานข้อมูล D1 ไม่สำเร็จ: " + (d.error || res.statusText));
+    }
   } catch (err) {
     console.error("Save config D1 failed:", err);
   }
@@ -1198,7 +1205,14 @@ async function loadBoards() {
   }
 }
 
+let lastAdminLogsFetchMs = 0;
+
 async function syncAdminCloudLive() {
+  if (selectedId && Date.now() - lastAdminLogsFetchMs > 4000) {
+    lastAdminLogsFetchMs = Date.now();
+    fetchBedLogs(selectedId);
+  }
+
   for (const bed of devices.keys()) {
     try {
       const res = await fetch("/api/bed/live?bed_id=" + encodeURIComponent(bed));

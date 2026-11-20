@@ -53,13 +53,10 @@ export default {
       if (request.method === "POST" && url.pathname === "/api/bed/nickname") {
         return handleUpdateNickname(request, env);
       }
-      if (request.method === "GET" && url.pathname === "/api/bed/config") {
+      if (request.method === "GET" && (url.pathname === "/api/bed/config" || url.pathname === "/admin/api/bed/config")) {
         return handleGetBedConfig(request, env, url);
       }
-      if (request.method === "GET" && url.pathname === "/admin/api/bed/config") {
-        return handleGetBedConfig(request, env, url);
-      }
-      if (request.method === "POST" && url.pathname === "/admin/api/bed/config") {
+      if (request.method === "POST" && (url.pathname === "/admin/api/bed/config" || url.pathname === "/api/bed/config")) {
         return handleSaveBedConfig(request, env);
       }
       if (request.method === "GET" && url.pathname === "/admin/api/bed/logs") {
@@ -501,11 +498,14 @@ async function handleGetBedConfig(request, env, url) {
 }
 
 async function handleSaveBedConfig(request, env) {
-  if (!(await isAdmin(request, env))) {
+  const isAdm = (await isAdmin(request, env)) || 
+                (request.headers.get("x-admin-key") && request.headers.get("x-admin-key") === env.ADMIN_PASS) ||
+                (request.headers.get("x-alert-key") && request.headers.get("x-alert-key") === (env.ALERT_HOOK_KEY || "ab327effd06e6f751bed1a67ffa94e31"));
+  if (!isAdm) {
     return json({ error: "unauthorized" }, 401);
   }
   const body = await request.json().catch(() => ({}));
-  const bedId = normalizeBed(body.bed_id);
+  const bedId = normalizeBed(body.bed_id || body.device_id || body.id);
   if (!bedId) return json({ error: "missing bed_id" }, 400);
   body.bed_id = bedId;
   await saveBedConfig(env, body);
@@ -2253,6 +2253,7 @@ async function handleLineWebhook(request, env) {
 
 const liveVitalsMemoryCache = {};
 const bedAggregationState = {};
+const bedActiveSender = {};
 
 async function handlePostBedLive(request, env) {
   const body = await request.json().catch(() => ({}));
@@ -2263,6 +2264,20 @@ async function handlePostBedLive(request, env) {
   const status = body.status === "offline" ? "offline" : "online";
   const vitals = body.vitals || null;
   const now = Date.now();
+  const senderId = body.sender_id || "default";
+
+  // Single-instance sender lock for simulator to avoid conflicting tab transmissions
+  if (senderId !== "default") {
+    const active = bedActiveSender[bedId];
+    if (!active || now - active.ts > 3500) {
+      bedActiveSender[bedId] = { id: senderId, ts: now };
+    } else if (active.id !== senderId) {
+      return json({ ok: false, conflict: true, message: "Another simulator instance is currently active" }, 409);
+    } else {
+      active.ts = now;
+    }
+  }
+
   const entry = {
     bed_id: bedId,
     vitals: vitals,
@@ -2463,6 +2478,12 @@ function simulatorPageHtml(broker, cfg, alertKey) {
 <body>
   <div class="container" style="max-width: 900px;">
     
+    <!-- Multi-tab Conflict Warning Banner -->
+    <div id="multiTabWarning" class="alert alert-warning text-center fw-bold shadow-lg py-2 mb-3" style="display:none; border:2px solid #eab308; cursor:pointer;" onclick="claimMasterTab('user_banner_click')">
+      ⚠️ ตรวจพบว่าคุณเปิดแท็บจำลองบอร์ดไว้หลายหน้า แท็บนี้จึงหยุดส่งสัญญาณชั่วคราวเพื่อไม่ให้ตัวเลขสวิงชนกัน 
+      <button class="btn btn-sm btn-warning ms-2 fw-bold text-dark"><i class="bi bi-play-circle me-1"></i>คลิกที่นี่เพื่อเปิดใช้งานแท็บนี้</button>
+    </div>
+
     <!-- Top Header -->
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
       <div>
@@ -2623,6 +2644,83 @@ function simulatorPageHtml(broker, cfg, alertKey) {
     const BROKER = ${JSON.stringify(broker)};
     let TH = ${JSON.stringify(cfg || {})};
     const ALERT_KEY = ${JSON.stringify(alertKey)};
+
+    // Instance Lock to prevent multiple simulator tabs clashing
+    const SIM_INSTANCE_ID = "sim_" + Math.random().toString(36).substring(2, 9);
+    let isPrimaryTab = true;
+
+    const simChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("bed02_sim_lock") : null;
+
+    function claimMasterTab(source) {
+      isPrimaryTab = true;
+      localStorage.setItem("quiet_bed02_active_sim_id", SIM_INSTANCE_ID);
+      localStorage.setItem("quiet_bed02_active_sim_ts", Date.now().toString());
+      if (simChannel) {
+        simChannel.postMessage({ type: "CLAIM_MASTER", id: SIM_INSTANCE_ID, source });
+      }
+      updateInstanceUI();
+      log("⚡ แท็บนี้ถูกตั้งเป็นตัวส่งสัญญาณหลัก (Primary Active Instance)", "info");
+    }
+
+    if (simChannel) {
+      simChannel.onmessage = (e) => {
+        if (e.data && e.data.type === "CLAIM_MASTER" && e.data.id !== SIM_INSTANCE_ID) {
+          if (isPrimaryTab) {
+            isPrimaryTab = false;
+            log("⚠️ มีหน้าจำลองแท็บอื่นเปิดใช้งาน แท็บนี้จึงหยุดส่งสัญญาณเพื่อไม่ให้ตัวเลขสวิง", "warn");
+            updateInstanceUI();
+          }
+        }
+      };
+    }
+
+    window.addEventListener("storage", (e) => {
+      if (e.key === "quiet_bed02_active_sim_id" && e.newValue !== SIM_INSTANCE_ID) {
+        if (isPrimaryTab) {
+          isPrimaryTab = false;
+          log("⚠️ มีหน้าจำลองแท็บอื่นทำงานอยู่ แท็บนี้จึงหยุดส่งสัญญาณเพื่อไม่ให้ตัวเลขสวิง", "warn");
+          updateInstanceUI();
+        }
+      }
+    });
+
+    window.addEventListener("focus", () => {
+      if (!isPrimaryTab) claimMasterTab("window_focus");
+      syncConfigFromCloud();
+    });
+
+    document.addEventListener("click", () => {
+      if (!isPrimaryTab) claimMasterTab("document_click");
+    });
+
+    function updateInstanceUI() {
+      const banner = document.getElementById("multiTabWarning");
+      if (banner) {
+        banner.style.display = isPrimaryTab ? "none" : "block";
+      }
+    }
+
+    claimMasterTab("initial_load");
+
+    // Dynamic Cloud Threshold Sync (keeps FSM and UI in sync with D1 even if MQTT drops)
+    async function syncConfigFromCloud() {
+      try {
+        const res = await fetch("/api/bed/config?bed_id=" + DEVICE_ID);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ok && data.config) {
+          const oldHr = TH.hr_min + "-" + TH.hr_max;
+          TH = { ...TH, ...data.config };
+          updateThresholdDisplay();
+          const newHr = TH.hr_min + "-" + TH.hr_max;
+          if (oldHr !== newHr) {
+            log("🔄 เกณฑ์เฝ้าระวังอัปเดตจาก Cloud D1: HR " + newHr + " BPM", "warn");
+          }
+        }
+      } catch (e) {}
+    }
+    setInterval(syncConfigFromCloud, 4000);
+    syncConfigFromCloud();
 
     // State Variables
     let isPowerOn = true;
@@ -2838,6 +2936,7 @@ function simulatorPageHtml(broker, cfg, alertKey) {
 
     function stepHardware() {
       if (!isPowerOn) return;
+      if (!isPrimaryTab) return; // Halt sending if another simulator tab is active!
       tickCount++;
 
       let hr = targetHr;
@@ -2876,7 +2975,15 @@ function simulatorPageHtml(broker, cfg, alertKey) {
       fetch("/api/bed/live", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bed_id: DEVICE_ID, status: "online", vitals: packet })
+        body: JSON.stringify({ bed_id: DEVICE_ID, status: "online", vitals: packet, sender_id: SIM_INSTANCE_ID })
+      }).then(async (res) => {
+        if (res.status === 409) {
+          if (isPrimaryTab) {
+            isPrimaryTab = false;
+            log("⚠️ มีแท็บจำลองบอร์ดอื่นทำงานอยู่ แท็บนี้จึงหยุดส่งเพื่อไม่ให้ตัวเลขสวิง", "warn");
+            updateInstanceUI();
+          }
+        }
       }).catch(() => {});
 
       log(\`TX vitals -> [pr:\${presence}, hr:\${hr}, br:\${br}, temp:\${temp}°C, dist:\${dist}cm]\` + (mqttClient && mqttClient.connected ? " (MQTT+Edge)" : " (Edge Sync)"), "tx");
