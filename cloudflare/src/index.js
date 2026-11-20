@@ -14,6 +14,9 @@ export default {
       if (request.method === "GET" && url.pathname === "/help") {
         return page(helpHtml());
       }
+      if (request.method === "POST" && (url.pathname === "/webhook" || url.pathname === "/api/line/webhook")) {
+        return handleLineWebhook(request, env);
+      }
       if ((request.method === "GET" || request.method === "POST") && url.pathname === "/logout") {
         return new Response(null, {
           status: 302,
@@ -1715,4 +1718,110 @@ function familyBedViewHtml(user, bedId, nickname, env) {
 
 function msgHtml(msg) {
   return shell("Quiet Health", `<p style="font-size:15px;color:#334155">${msg}</p><p><a href="/">กลับหน้าหลัก</a></p>`);
+}
+
+async function handleLineWebhook(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const events = body.events || [];
+  const boards = await listBoards(env);
+
+  for (const ev of events) {
+    const userId = ev.source && ev.source.userId;
+    const replyToken = ev.replyToken;
+    if (!userId) continue;
+
+    // Fetch user profile from LINE if token is available
+    let displayName = "ผู้ดูแล";
+    let pictureUrl = "";
+    if (env.LINE_CHANNEL_ACCESS_TOKEN) {
+      try {
+        const profRes = await fetch("https://api.line.me/v2/bot/profile/" + userId, {
+          headers: { Authorization: "Bearer " + env.LINE_CHANNEL_ACCESS_TOKEN },
+        });
+        if (profRes.ok) {
+          const prof = await profRes.json();
+          displayName = prof.displayName || displayName;
+          pictureUrl = prof.pictureUrl || "";
+        }
+      } catch (e) {}
+    }
+
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO users (user_id, display_name, picture_url, is_admin, created_at)
+       VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         display_name = excluded.display_name,
+         picture_url = excluded.picture_url`
+    ).bind(userId, displayName, pictureUrl, now).run();
+
+    if (ev.type === "message" && ev.message && ev.message.type === "text") {
+      const rawText = String(ev.message.text || "").trim();
+      const match = rawText.match(/bed-\d+/i) || rawText.match(/([a-zA-Z0-9_-]{3,20})/);
+      const possibleBed = match ? normalizeBed(match[0]) : "";
+
+      if (possibleBed && boards.includes(possibleBed)) {
+        await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare(
+          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+        ).bind(userId, possibleBed, now).run();
+
+        if (replyToken && env.LINE_CHANNEL_ACCESS_TOKEN) {
+          await fetch("https://api.line.me/v2/bot/message/reply", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              Authorization: "Bearer " + env.LINE_CHANNEL_ACCESS_TOKEN,
+            },
+            body: JSON.stringify({
+              replyToken,
+              messages: [
+                {
+                  type: "text",
+                  text: `✅ ผูกเตียง ${possibleBed} สำเร็จเรียบร้อยแล้วครับ!\n\nระบบจะส่งการแจ้งเตือนฉุกเฉินมาที่ห้องแชทนี้ทันทีเมื่อชีพจรหรืออุณหภูมิผิดปกติ\n\n👉 เปิดดูเตียงสด: https://quiet-health.pakiyhm.workers.dev/`,
+                },
+              ],
+            }),
+          });
+        }
+      } else if (replyToken && env.LINE_CHANNEL_ACCESS_TOKEN) {
+        const available = boards.length ? boards.join(", ") : "bed-01";
+        await fetch("https://api.line.me/v2/bot/message/reply", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer " + env.LINE_CHANNEL_ACCESS_TOKEN,
+          },
+          body: JSON.stringify({
+            replyToken,
+            messages: [
+              {
+                type: "text",
+                text: `👋 สวัสดีครับคุณ ${displayName}\n\nพิมพ์รหัสเตียง เช่น "${available}" เพื่อผูกรับการแจ้งเตือนฉุกเฉินได้ทันทีครับ`,
+              },
+            ],
+          }),
+        });
+      }
+    } else if (ev.type === "follow" && replyToken && env.LINE_CHANNEL_ACCESS_TOKEN) {
+      const available = boards.length ? boards.join(", ") : "bed-01";
+      await fetch("https://api.line.me/v2/bot/message/reply", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer " + env.LINE_CHANNEL_ACCESS_TOKEN,
+        },
+        body: JSON.stringify({
+          replyToken,
+          messages: [
+            {
+              type: "text",
+              text: `👋 สวัสดีครับ ยินดีต้อนรับสู่ Quiet Health\n\nพิมพ์รหัสเตียง เช่น "${available}" เพื่อรับการแจ้งเตือนฉุกเฉินได้ทันทีครับ`,
+            },
+          ],
+        }),
+      });
+    }
+  }
+  return new Response("OK", { status: 200 });
 }
