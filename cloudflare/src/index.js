@@ -29,6 +29,9 @@ export default {
       if (request.method === "GET" && url.pathname === "/api/vitals/history") {
         return handleGetVitalsHistory(request, env, url);
       }
+      if (request.method === "POST" && url.pathname === "/api/bed/nickname") {
+        return handleUpdateNickname(request, env);
+      }
       if (request.method === "POST" && url.pathname === "/admin/api/vitals/aggregate") {
         return handlePostVitalsAggregate(request, env);
       }
@@ -160,7 +163,7 @@ function page(html, headers = {}) {
   });
 }
 
-function redirectLogin(env) {
+function redirectLogin(env, targetBed = "") {
   if (!env.LINE_LOGIN_CHANNEL_ID || !env.LINE_LOGIN_CALLBACK) {
     return page(msgHtml("ยังเปิดเข้าสู่ระบบด้วยไลน์ไม่ได้ แจ้งคนติดตั้ง"));
   }
@@ -168,30 +171,48 @@ function redirectLogin(env) {
   u.searchParams.set("response_type", "code");
   u.searchParams.set("client_id", env.LINE_LOGIN_CHANNEL_ID);
   u.searchParams.set("redirect_uri", env.LINE_LOGIN_CALLBACK);
-  u.searchParams.set("state", "login");
+  u.searchParams.set("state", targetBed ? `bind:${targetBed}` : "login");
   u.searchParams.set("scope", "profile openid");
   return Response.redirect(u.toString(), 302);
 }
 
 async function handleFamilyHome(request, env) {
+  const url = new URL(request.url);
+  const qBed = normalizeBed(url.searchParams.get("bed") || url.searchParams.get("bed_id"));
   const user = await requireFamily(request, env);
   if (!user) {
+    if (qBed) {
+      return redirectLogin(env, qBed);
+    }
     return page(familyHomeHtml());
   }
+
+  // If user scanned QR code (?bed=...) and is logged in:
+  if (qBed) {
+    const boards = await listBoards(env);
+    if (boards.includes(qBed)) {
+      const now = new Date().toISOString();
+      await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
+      await env.DB.prepare(
+        "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+      )
+        .bind(user.user_id, qBed, now)
+        .run();
+      return Response.redirect(new URL("/", request.url).origin + "/", 302);
+    }
+  }
+
   const boards = await listBoards(env);
   if (!boards.length) {
     return page(msgHtml("ยังไม่มีเครื่องในระบบ ให้คนติดตั้งเสียบปลั๊กแล้วกดเพิ่มเครื่องในจอดูแลก่อน"));
   }
   const sub = await env.DB.prepare(
-    "SELECT bed_id, status FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1"
+    "SELECT bed_id, status, nickname FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1"
   )
     .bind(user.user_id)
     .first();
   if (sub && sub.bed_id) {
-    if (sub.status === "pending") {
-      return page(pendingApprovalHtml(user, sub.bed_id));
-    }
-    return page(familyBedViewHtml(user, sub.bed_id, env));
+    return page(familyBedViewHtml(user, sub.bed_id, sub.nickname || "", env));
   }
   return page(bindHtml(user.display_name, boards));
 }
@@ -236,6 +257,23 @@ async function handleCallback(env, url) {
     .bind(me.userId, me.displayName || "", me.pictureUrl || "", now)
     .run();
 
+  // If OAuth state came from QR code scan (e.g. state=bind:bed-01)
+  const state = url.searchParams.get("state") || "";
+  if (state.startsWith("bind:")) {
+    const autoBed = normalizeBed(state.slice(5));
+    if (autoBed) {
+      const boards = await listBoards(env);
+      if (boards.includes(autoBed)) {
+        await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(me.userId).run();
+        await env.DB.prepare(
+          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+        )
+          .bind(me.userId, autoBed, now)
+          .run();
+      }
+    }
+  }
+
   return new Response(null, {
     status: 302,
     headers: {
@@ -253,51 +291,51 @@ async function handleBind(request, env) {
   const boards = await listBoards(env);
   const form = await request.formData();
   const bed = normalizeBed(form.get("bed_id"));
+  const nickname = String(form.get("nickname") || "").trim().slice(0, 40);
+
   if (!bed || !boards.includes(bed)) {
-    return page(bindHtml(user.display_name, boards, "ยังไม่พบรหัสนี้ ให้คนดูจอกดเพิ่มเครื่องก่อน แล้วลองใหม่"));
+    return page(bindHtml(user.display_name, boards, "ไม่พบรหัสเครื่อง (Credential) นี้ กรุณาตรวจสอบรหัสบนตัวเครื่องหรือสแกน QR Code ประจำเครื่อง"));
   }
   const now = new Date().toISOString();
 
-  // Check auto-approve setting in DB
-  const autoSetting = await env.DB.prepare(
-    "SELECT value FROM settings WHERE key = 'auto_approve_binding'"
-  ).first();
-
-  // Check if bed already has any approved followers
-  const existingApproved = await env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM subscriptions WHERE bed_id = ? AND status = 'approved'"
-  ).bind(bed).first();
-
-  // Mode: If auto_approve is turned on in settings, OR if this bed has no one approved yet (First user / Home Caretaker)
-  const isAuto = (autoSetting && autoSetting.value === "1") || (!existingApproved || existingApproved.count === 0);
-  const status = isAuto ? "approved" : "pending";
-
+  // Device Credential Match -> Instant approved access!
   await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
   await env.DB.prepare(
-    "INSERT INTO subscriptions (user_id, bed_id, created_at, status) VALUES (?, ?, ?, ?)"
+    "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', ?)"
   )
-    .bind(user.user_id, bed, now, status)
+    .bind(user.user_id, bed, now, nickname)
     .run();
 
   const baseUrl = env.LINE_LOGIN_CALLBACK
     ? new URL(env.LINE_LOGIN_CALLBACK).origin
     : "https://quiet-health.pakiyhm.workers.dev";
 
-  if (status === "pending") {
-    await sendLinePush(
-      env,
-      user.user_id,
-      `📥 ได้รับคำขอผูกเตียง [${bed}] แล้ว\n\nระบบกำลังส่งเรื่องให้ผู้ดูแล (Admin) ตรวจสอบและอนุมัติ\nเมื่อได้รับการอนุมัติแล้ว ระบบจะส่งข้อความแจ้งเตือนกลับมาในไลน์นี้ทันทีครับ`
-    );
-  } else {
-    await sendLinePush(
-      env,
-      user.user_id,
-      `✅ คุณได้รับอนุมัติติดตามเตียง [${bed}] เรียบร้อยแล้ว (ผู้ดูแลหลัก)\n\nแตะเมนูใน LINE หรือคลิกลิงก์ด้านล่างเพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/`
-    );
-  }
+  const bedLabel = nickname ? `${nickname} (${bed})` : bed;
+  await sendLinePush(
+    env,
+    user.user_id,
+    `✅ เชื่อมต่อเตียง [${bedLabel}] เรียบร้อยแล้ว!\n\nแตะเมนูใน LINE หรือคลิกลิงก์ด้านล่างเพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/`
+  );
 
   return Response.redirect(new URL("/", request.url).toString(), 302);
+}
+
+async function handleUpdateNickname(request, env) {
+  const user = await requireFamily(request, env);
+  if (!user) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const bedId = normalizeBed(body.bed_id);
+  const nickname = String(body.nickname || "").trim().slice(0, 40);
+  if (!bedId) {
+    return json({ error: "missing bed_id" }, 400);
+  }
+  await env.DB.prepare(
+    "UPDATE subscriptions SET nickname = ? WHERE user_id = ? AND bed_id = ?"
+  ).bind(nickname, user.user_id, bedId).run();
+
+  return json({ ok: true, bed_id: bedId, nickname });
 }
 
 async function handleUnbind(request, env) {
@@ -885,7 +923,10 @@ async function dispatchLineAlert(payload, env) {
   }
   let sent = 0;
   const errors = [];
-  for (const to of targets) {
+  for (const t of targets) {
+    const to = t.user_id;
+    const label = t.nickname ? `${t.nickname} (${deviceId})` : deviceId;
+    const userText = text.replace(new RegExp(deviceId, "g"), label);
     const res = await fetch("https://api.line.me/v2/bot/message/push", {
       method: "POST",
       headers: {
@@ -894,7 +935,7 @@ async function dispatchLineAlert(payload, env) {
       },
       body: JSON.stringify({
         to,
-        messages: [{ type: "text", text: text.slice(0, 950) }],
+        messages: [{ type: "text", text: userText.slice(0, 950) }],
       }),
     });
     if (res.ok) {
@@ -907,10 +948,10 @@ async function dispatchLineAlert(payload, env) {
 }
 
 async function targetsForBed(env, bedId) {
-  const people = await env.DB.prepare("SELECT user_id FROM subscriptions WHERE bed_id = ? AND status = 'approved'")
+  const people = await env.DB.prepare("SELECT user_id, nickname FROM subscriptions WHERE bed_id = ? AND status = 'approved'")
     .bind(bedId)
     .all();
-  return [...new Set((people.results || []).map((row) => row.user_id))];
+  return people.results || [];
 }
 
 function cookie(request, name) {
@@ -1022,16 +1063,26 @@ function adminLoginHtml(error) {
 }
 
 function bindHtml(name, boards, error) {
-  const hint = boards.length ? boards.join(", ") : "ยังไม่มีเครื่อง";
+  const hint = boards.length ? boards.join(", ") : "เช่น bed-01";
   return shell(
-    "ผูกเตียงคนไข้",
-    `<h1>ผูกเตียงคนไข้</h1>
-     <p style="color:#64748b;margin-bottom:12px">สวัสดีคุณ <strong>${escapeHtml(name || "ผู้ดูแล")}</strong></p>
-     ${error ? `<p class="err">${escapeHtml(error)}</p>` : "<p style='font-size:14px;color:#334155'>ใส่รหัสเตียง เช่น <code>bed-01</code> เพื่อเปิดดูคนไข้และรับแจ้งเตือนเมื่อหัวใจ/หายใจผิดปกติ</p>"}
+    "เชื่อมต่อเตียงคนไข้",
+    `<h1>เชื่อมต่อเครื่องเตียง</h1>
+     <p style="color:#64748b;margin-bottom:14px">สวัสดีคุณ <strong>${escapeHtml(name || "ผู้ดูแล")}</strong></p>
+     ${error ? `<p class="err">${escapeHtml(error)}</p>` : `<p style='font-size:14px;color:#334155'>ใส่รหัสประจำเครื่อง (Device Credential) หรือสแกน QR Code เพื่อเปิดดูเตียงคนไข้สดได้ทันที</p>`}
      <form method="post" action="/bind">
-       <p><input name="bed_id" placeholder="${escapeHtml(hint)}" required autofocus></p>
-       <p><button type="submit">บันทึกและเปิดดูเตียง</button></p>
+       <div style="margin-bottom:12px">
+         <label style="font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:4px">รหัสประจำเครื่อง (Device Credential)</label>
+         <input name="bed_id" placeholder="${escapeHtml(hint)}" required autofocus autocomplete="off" autocorrect="off" autocapitalize="off">
+       </div>
+       <div style="margin-bottom:16px">
+         <label style="font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:4px">ชื่อเรียกเตียงสำหรับคุณ (เช่น เตียงคุณพ่อ, เตียงคุณยาย)</label>
+         <input name="nickname" placeholder="เช่น เตียงคุณพ่อ (ไม่บังคับ)">
+       </div>
+       <p><button type="submit">🚀 เชื่อมต่อและเปิดดูเตียง</button></p>
      </form>
+     <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:12px;padding:12px;font-size:13px;color:#0369a1;margin-top:16px">
+       💡 <strong>สแกน QR Code:</strong> หากมีสติกเกอร์ QR Code ติดบนตัวเครื่อง สามารถใช้กล้องมือถือสแกนเพื่อเปิดดูเตียงได้ทันทีโดยไม่ต้องพิมพ์
+     </div>
      <p style="font-size:13px;text-align:center;margin-top:16px"><a href="/help">วิธีใช้ระบบ</a></p>`
   );
 }
@@ -1167,7 +1218,7 @@ function pendingApprovalHtml(user, bedId) {
 </html>`;
 }
 
-function familyBedViewHtml(user, bedId, env) {
+function familyBedViewHtml(user, bedId, nickname, env) {
   const broker = {
     url: env.MQTT_WSS_URL || "",
     username: env.MQTT_USERNAME || "",
@@ -1178,7 +1229,7 @@ function familyBedViewHtml(user, bedId, env) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>เตียง ${escapeHtml(bedId)} — Quiet Health</title>
+  <title>${escapeHtml(nickname || bedId)} — Quiet Health</title>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="/dash/mqtt.min.js"></script>
@@ -1254,13 +1305,6 @@ function familyBedViewHtml(user, bedId, env) {
       text-align: center;
     }
     .hero-title { font-size: 13px; color: var(--muted); margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
-    .bed-badge {
-      display: inline-block;
-      font-size: 26px;
-      font-weight: 700;
-      color: var(--primary);
-      margin-bottom: 8px;
-    }
     .occupancy-box {
       margin: 10px 0 12px;
     }
@@ -1395,8 +1439,14 @@ function familyBedViewHtml(user, bedId, env) {
     </div>
 
     <div class="hero-card">
-      <div class="hero-title">สถานะเตียงปัจจุบัน</div>
-      <div class="bed-badge">${escapeHtml(bedId)}</div>
+      <div class="hero-title">สถานะเตียง</div>
+      <div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:2px;">
+        <span id="bedNicknameText" style="font-size:24px;font-weight:700;color:var(--text);">${escapeHtml(nickname || bedId)}</span>
+        <button type="button" onclick="editBedNickname()" title="ตั้งชื่อเรียกเตียง" style="background:#f1f5f9;border:1px solid #cbd5e1;cursor:pointer;font-size:12px;padding:3px 8px;border-radius:6px;color:#475569;">✏️ ตั้งชื่อ</button>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+        รหัสเครื่อง (Credential): <code style="background:#f8fafc;border:1px solid #e2e8f0;padding:2px 6px;border-radius:4px;color:var(--primary);font-weight:600;">${escapeHtml(bedId)}</code>
+      </div>
       
       <div class="occupancy-box">
         <div id="occupancyBadge" class="occupancy-pill occ-offline">
@@ -1410,6 +1460,8 @@ function familyBedViewHtml(user, bedId, env) {
           <span>●</span> <span id="mainStatusText">รอสัญญาณจากเครื่อง...</span>
         </span>
       </div>
+      <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">ยังไม่ได้รับสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊ก/WiFi)</div>
+    </div>
       <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">ยังไม่ได้รับสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊ก/WiFi)</div>
     </div>
 
@@ -1626,6 +1678,22 @@ function familyBedViewHtml(user, bedId, env) {
       } catch (e) {
         console.warn('MQTT err:', e);
       }
+    }
+
+    function editBedNickname() {
+      const current = document.getElementById('bedNicknameText').textContent.trim();
+      const next = prompt('ตั้งชื่อเรียกเตียงนี้สำหรับคุณ (เช่น เตียงคุณพ่อ, เตียงคุณยาย):', current);
+      if (next === null) return;
+      const clean = next.trim();
+      fetch('/api/bed/nickname', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ bed_id: BED_ID, nickname: clean })
+      }).then(r => r.json()).then(data => {
+        if (data.ok) {
+          document.getElementById('bedNicknameText').textContent = clean || BED_ID;
+        }
+      }).catch(e => console.error(e));
     }
 
     loadHistory();

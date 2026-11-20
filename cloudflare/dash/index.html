@@ -280,9 +280,14 @@
                     </h1>
                     <p class="view-subtitle mb-0">ค่าตอนนี้ และการตั้งเกณฑ์แจ้งไลน์</p>
                 </div>
-                <button class="btn btn-outline-secondary" onclick="closeDetailView()">
-                    <i class="bi bi-arrow-left me-1"></i>กลับ
-                </button>
+                <div class="d-flex gap-2">
+                    <button class="btn btn-outline-primary" onclick="showBedQrModal(selectedId)">
+                        <i class="bi bi-qr-code me-1"></i>QR Code ประจำเครื่อง
+                    </button>
+                    <button class="btn btn-outline-secondary" onclick="closeDetailView()">
+                        <i class="bi bi-arrow-left me-1"></i>กลับ
+                    </button>
+                </div>
             </div>
 
             <div class="row g-4">
@@ -486,6 +491,36 @@
             </div>
         </section>
     </main>
+
+    <div class="modal fade" id="bedQrModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">
+                        <i class="bi bi-qr-code me-2"></i>QR Code ประจำเครื่อง (Device Credential)
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body text-center py-4">
+                    <p class="text-muted small mb-3">ให้ครอบครัวใช้กล้องมือถือหรือ LINE สแกน QR Code นี้เพื่อเปิดดูเตียงได้ทันที</p>
+                    <div id="qr-code-img-container" class="mb-3">
+                        <img id="qr-code-img" src="" alt="QR Code" style="width:200px;height:200px;border-radius:12px;border:1px solid #e2e8f0;padding:8px;background:#fff;">
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small text-muted">รหัส Credential ประจำเครื่อง:</label>
+                        <div class="input-group" style="max-width:320px;margin:0 auto;">
+                            <input type="text" class="form-control text-center font-monospace fw-bold" id="qr-bed-id-input" readonly>
+                            <button class="btn btn-outline-secondary" type="button" onclick="copyBedCredential()"><i class="bi bi-clipboard"></i> คัดลอก</button>
+                        </div>
+                    </div>
+                    <div class="small text-muted" id="qr-direct-link" style="word-break:break-all;"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">ปิด</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <div class="modal fade" id="addDeviceModal" tabindex="-1" aria-labelledby="addDeviceModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">

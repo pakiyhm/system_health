@@ -25,6 +25,7 @@ let defaults = {
 let selectedId = null;
 let addModal;
 let calModal;
+let qrModal;
 const notes = JSON.parse(localStorage.getItem("qh-notes") || "{}");
 
 function escapeText(s) {
@@ -759,10 +760,11 @@ function peopleRowsHtml(id) {
         if (!uid) return "";
         const name = escapeText(row.display_name || row.user_id || "ผู้ใช้ไลน์");
         const pic = row.picture_url ? `<img src="${escapeText(row.picture_url)}" style="width:22px;height:22px;border-radius:50%;object-fit:cover;">` : "";
+        const nickTag = row.nickname ? ` <span class="badge bg-light text-primary border ms-1">${escapeText(row.nickname)}</span>` : "";
         return `<div class="people-row" style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;">
           <div style="display:flex;align-items:center;gap:8px;">
             ${pic}
-            <strong>${name}</strong>
+            <strong>${name}</strong>${nickTag}
           </div>
           <button type="button" class="btn btn-sm btn-outline-danger" style="padding:2px 8px;font-size:12px;" onclick="event.stopPropagation(); removePerson('${uid}','${id}')">ลบ</button>
         </div>`;
@@ -1240,9 +1242,39 @@ async function testLineAlert() {
   }
 }
 
+function showBedQrModal(id) {
+  if (!id) return;
+  const baseUrl = window.location.origin;
+  const targetUrl = `${baseUrl}/?bed=${encodeURIComponent(id)}`;
+  const qrImg = document.getElementById("qr-code-img");
+  if (qrImg) {
+    qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(targetUrl)}`;
+  }
+  const input = document.getElementById("qr-bed-id-input");
+  if (input) input.value = id;
+  const link = document.getElementById("qr-direct-link");
+  if (link) link.textContent = targetUrl;
+  if (qrModal) qrModal.show();
+}
+
+function copyBedCredential() {
+  const input = document.getElementById("qr-bed-id-input");
+  if (input && input.value) {
+    navigator.clipboard.writeText(input.value).then(() => {
+      window.alert("คัดลอกรหัส Credential เรียบร้อย: " + input.value);
+    }).catch(() => {
+      input.select();
+      document.execCommand("copy");
+      window.alert("คัดลอกรหัส Credential เรียบร้อย: " + input.value);
+    });
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   addModal = new bootstrap.Modal(document.getElementById("addDeviceModal"));
   calModal = new bootstrap.Modal(document.getElementById("calibrateModal"));
+  const qrEl = document.getElementById("bedQrModal");
+  if (qrEl) qrModal = new bootstrap.Modal(qrEl);
   loadBoards();
   setInterval(() => {
     for (const id of devices.keys()) {
