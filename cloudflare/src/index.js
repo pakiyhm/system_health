@@ -1788,8 +1788,26 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
         occIcon.textContent = '🛌';
         occText.textContent = 'มีคนอยู่บนเตียง';
 
-        pill.className = 'status-pill status-normal';
-        text.textContent = 'สัญญาณปกติ';
+        const hrMin = Number(BED_CFG.hr_min) || 45;
+        const hrMax = Number(BED_CFG.hr_max) || 120;
+        const tMin = Number(BED_CFG.temp_min) || 28.0;
+        const tMax = Number(BED_CFG.temp_max) || 38.5;
+        const brMin = Number(BED_CFG.breath_min) || 8;
+        const brMax = Number(BED_CFG.breath_max) || 28;
+
+        const hrBad = hr > 0 && (hr < hrMin || hr > hrMax);
+        const brBad = br > 0 && (br < brMin || br > brMax);
+        const tempBad = mlxOk && tRoi > 0 && (tRoi < tMin || tRoi > tMax);
+
+        if (hrBad || brBad || tempBad) {
+          pill.className = 'status-pill status-alert';
+          if (hrBad) text.textContent = '🚨 ชีพจรหลุดเกณฑ์ (' + Math.round(hr) + ' BPM)';
+          else if (tempBad) text.textContent = '🚨 อุณหภูมิหลุดเกณฑ์ (' + tRoi.toFixed(1) + '°C)';
+          else text.textContent = '🚨 การหายใจหลุดเกณฑ์ (' + Math.round(br) + '/น.)';
+        } else {
+          pill.className = 'status-pill status-normal';
+          text.textContent = 'สัญญาณปกติ';
+        }
 
         document.getElementById('val-hr').textContent = hr > 0 ? Math.round(hr) : 'กำลังจับชีพจร...';
         document.getElementById('val-br').textContent = br > 0 ? Math.round(br) : 'กำลังจับจังหวะ...';
@@ -1912,17 +1930,23 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
           client.subscribe('health/' + BED_ID + '/status');
         });
         client.on('reconnect', () => {
-          document.getElementById('liveDot').className = 'live-dot dot-offline';
-          document.getElementById('liveStatusText').textContent = 'กำลังเชื่อมต่อใหม่...';
+          if (!lastPacketTime || Date.now() - lastPacketTime > 8000) {
+            document.getElementById('liveDot').className = 'live-dot dot-offline';
+            document.getElementById('liveStatusText').textContent = 'กำลังเชื่อมต่อใหม่...';
+          }
         });
         client.on('offline', () => {
-          document.getElementById('liveDot').className = 'live-dot dot-offline';
-          document.getElementById('liveStatusText').textContent = 'ขาดการเชื่อมต่อ';
+          if (!lastPacketTime || Date.now() - lastPacketTime > 8000) {
+            document.getElementById('liveDot').className = 'live-dot dot-offline';
+            document.getElementById('liveStatusText').textContent = 'ขาดการเชื่อมต่อ';
+          }
         });
         client.on('error', (err) => {
           console.warn('MQTT err:', err);
-          document.getElementById('liveDot').className = 'live-dot dot-offline';
-          document.getElementById('liveStatusText').textContent = 'เชื่อมต่อไม่สำเร็จ';
+          if (!lastPacketTime || Date.now() - lastPacketTime > 8000) {
+            document.getElementById('liveDot').className = 'live-dot dot-offline';
+            document.getElementById('liveStatusText').textContent = 'เชื่อมต่อไม่สำเร็จ';
+          }
         });
         client.on('message', (topic, payload) => {
           const raw = payload.toString();
