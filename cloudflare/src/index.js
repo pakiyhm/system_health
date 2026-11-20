@@ -14,6 +14,15 @@ export default {
       if (request.method === "GET" && url.pathname === "/help") {
         return page(helpHtml());
       }
+      if ((request.method === "GET" || request.method === "POST") && url.pathname === "/logout") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "/",
+            "Set-Cookie": `${FAMILY_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+          },
+        });
+      }
       if (request.method === "GET" && url.pathname === "/login") {
         return redirectLogin(env);
       }
@@ -1084,7 +1093,7 @@ function bindHtml(name, boards, error) {
      <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:12px;padding:12px;font-size:13px;color:#0369a1;margin-top:16px">
        💡 <strong>สแกน QR Code:</strong> หากมีสติกเกอร์ QR Code ติดบนตัวเครื่อง สามารถใช้กล้องมือถือสแกนเพื่อเปิดดูเตียงได้ทันทีโดยไม่ต้องพิมพ์
      </div>
-     <p style="font-size:13px;text-align:center;margin-top:16px"><a href="/help">วิธีใช้ระบบ</a></p>`
+     <p style="font-size:13px;text-align:center;margin-top:16px"><a href="/help">วิธีใช้ระบบ</a> &bull; <a href="/logout" style="color:#ef4444">ออกจากระบบ</a></p>`
   );
 }
 
@@ -1432,6 +1441,7 @@ function familyBedViewHtml(user, bedId, nickname, env) {
       <div class="user-pill">
         ${user.picture_url ? `<img src="${escapeHtml(user.picture_url)}">` : ""}
         <span>${escapeHtml(user.display_name || "ผู้ดูแล")}</span>
+        <a href="/logout" style="color:var(--muted);text-decoration:none;font-size:11px;margin-left:4px" title="ออกจากระบบ">✕</a>
       </div>
       <div style="font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px;">
         <span class="live-dot dot-offline" id="liveDot"></span>
