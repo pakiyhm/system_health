@@ -57,3 +57,27 @@ CREATE TABLE IF NOT EXISTS alert_events (
   snapshot_data TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_bed_time ON alert_events(bed_id, started_at);
+
+CREATE TABLE IF NOT EXISTS bed_configs (
+  bed_id TEXT PRIMARY KEY,
+  hr_min REAL NOT NULL DEFAULT 45,
+  hr_max REAL NOT NULL DEFAULT 120,
+  temp_min REAL NOT NULL DEFAULT 28.0,
+  temp_max REAL NOT NULL DEFAULT 38.5,
+  breath_min REAL NOT NULL DEFAULT 8,
+  breath_max REAL NOT NULL DEFAULT 28,
+  verify_count INTEGER NOT NULL DEFAULT 5,
+  verify_sec INTEGER NOT NULL DEFAULT 10,
+  line_repeat_sec INTEGER NOT NULL DEFAULT 60,
+  hr_offset REAL NOT NULL DEFAULT 0.0,
+  temp_offset REAL NOT NULL DEFAULT 0.0,
+  breath_offset REAL NOT NULL DEFAULT 0.0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bed_live (
+  bed_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'offline',
+  vitals TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);

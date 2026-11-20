@@ -489,14 +489,22 @@ function currentConfig(id, extra) {
   };
 }
 
-function publishConfig(id, extra) {
-  if (!window.mqttClient) {
-    return;
-  }
+async function publishConfig(id, extra) {
   const cfg = currentConfig(id, extra);
   const dev = ensureCard(id);
   dev.cfg = { ...dev.cfg, ...cfg };
-  window.mqttClient.publish(`health/${id}/config`, JSON.stringify(cfg), { retain: true });
+  try {
+    await fetch("/admin/api/bed/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+  } catch (err) {
+    console.error("Save config D1 failed:", err);
+  }
+  if (window.mqttClient) {
+    window.mqttClient.publish(`health/${id}/config`, JSON.stringify(cfg), { retain: true });
+  }
   paintCard(id);
 }
 
@@ -532,6 +540,18 @@ function openDetailView(id) {
   paintDetail(id);
   renderPeople();
   renderEventLog();
+
+  fetch("/admin/api/bed/config?bed_id=" + encodeURIComponent(id))
+    .then((r) => r.json())
+    .then((data) => {
+      if (data.ok && data.config) {
+        const dev = ensureCard(id);
+        dev.cfg = { ...dev.cfg, ...data.config };
+        fillForm(id);
+        paintDetail(id);
+      }
+    })
+    .catch((e) => console.error("Load D1 config err:", e));
 }
 
 function showView(id) {
@@ -1126,6 +1146,40 @@ async function loadBoards() {
     setConnection("โหลดรายการเครื่องไม่ได้", "err");
   }
 }
+
+async function syncAdminCloudLive() {
+  for (const bed of devices.keys()) {
+    try {
+      const res = await fetch("/api/bed/live?bed_id=" + encodeURIComponent(bed));
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!data.ok) continue;
+      const dev = devices.get(bed);
+      if (!dev) continue;
+
+      if (data.status === "online" && Array.isArray(data.vitals)) {
+        if (!dev.lastMs || Date.now() - dev.lastMs > 2500) {
+          dev.vitals = parseVitals(data.vitals, bed);
+          dev.lastMs = Date.now();
+          dev.mqttStatus = "online";
+          paintCard(bed);
+          if (selectedId === bed) {
+            paintDetail(bed);
+          }
+        }
+      } else if (data.status === "offline") {
+        if (!dev.lastMs || Date.now() - dev.lastMs > 8000) {
+          dev.mqttStatus = "offline";
+          paintCard(bed);
+          if (selectedId === bed) {
+            paintDetail(bed);
+          }
+        }
+      }
+    } catch (e) {}
+  }
+}
+setInterval(syncAdminCloudLive, 1500);
 
 const vitalsBuffers = new Map();
 

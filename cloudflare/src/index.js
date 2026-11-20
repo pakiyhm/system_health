@@ -38,11 +38,29 @@ export default {
       if (request.method === "POST" && url.pathname === "/unbind") {
         return handleUnbind(request, env);
       }
+      if (request.method === "GET" && (url.pathname === "/simulator" || url.pathname === "/sim")) {
+        return handleSimulatorPage(request, env);
+      }
+      if (request.method === "POST" && url.pathname === "/api/bed/live") {
+        return handlePostBedLive(request, env);
+      }
+      if (request.method === "GET" && url.pathname === "/api/bed/live") {
+        return handleGetBedLive(request, env, url);
+      }
       if (request.method === "GET" && url.pathname === "/api/vitals/history") {
         return handleGetVitalsHistory(request, env, url);
       }
       if (request.method === "POST" && url.pathname === "/api/bed/nickname") {
         return handleUpdateNickname(request, env);
+      }
+      if (request.method === "GET" && url.pathname === "/api/bed/config") {
+        return handleGetBedConfig(request, env, url);
+      }
+      if (request.method === "GET" && url.pathname === "/admin/api/bed/config") {
+        return handleGetBedConfig(request, env, url);
+      }
+      if (request.method === "POST" && url.pathname === "/admin/api/bed/config") {
+        return handleSaveBedConfig(request, env);
       }
       if (request.method === "POST" && url.pathname === "/admin/api/vitals/aggregate") {
         return handlePostVitalsAggregate(request, env);
@@ -156,6 +174,32 @@ async function ensureSchema(env) {
         snapshot_data TEXT NOT NULL DEFAULT ''
       )`
     ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS bed_configs (
+        bed_id TEXT PRIMARY KEY,
+        hr_min REAL NOT NULL DEFAULT 45,
+        hr_max REAL NOT NULL DEFAULT 120,
+        temp_min REAL NOT NULL DEFAULT 28.0,
+        temp_max REAL NOT NULL DEFAULT 38.5,
+        breath_min REAL NOT NULL DEFAULT 8,
+        breath_max REAL NOT NULL DEFAULT 28,
+        verify_count INTEGER NOT NULL DEFAULT 5,
+        verify_sec INTEGER NOT NULL DEFAULT 10,
+        line_repeat_sec INTEGER NOT NULL DEFAULT 60,
+        hr_offset REAL NOT NULL DEFAULT 0.0,
+        temp_offset REAL NOT NULL DEFAULT 0.0,
+        breath_offset REAL NOT NULL DEFAULT 0.0,
+        updated_at TEXT NOT NULL
+      )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS bed_live (
+        bed_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'offline',
+        vitals TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      )`
+    ).run();
     schemaChecked = true;
   } catch (err) {
     console.error("ensureSchema error:", err);
@@ -191,6 +235,7 @@ function redirectLogin(env, targetBed = "") {
 async function handleFamilyHome(request, env) {
   const url = new URL(request.url);
   const qBed = normalizeBed(url.searchParams.get("bed") || url.searchParams.get("bed_id"));
+  const action = url.searchParams.get("action");
   const user = await requireFamily(request, env);
   if (!user) {
     if (qBed) {
@@ -200,17 +245,15 @@ async function handleFamilyHome(request, env) {
   }
 
   // If user scanned QR code (?bed=...) and is logged in:
-  if (qBed) {
+  if (qBed && action !== "add") {
     const boards = await listBoards(env);
     if (boards.includes(qBed)) {
       const now = new Date().toISOString();
-      await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
       await env.DB.prepare(
-        "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+        "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '') ON CONFLICT(user_id, bed_id) DO NOTHING"
       )
         .bind(user.user_id, qBed, now)
         .run();
-      return Response.redirect(new URL("/", request.url).origin + "/", 302);
     }
   }
 
@@ -218,15 +261,32 @@ async function handleFamilyHome(request, env) {
   if (!boards.length) {
     return page(msgHtml("ยังไม่มีเครื่องในระบบ ให้คนติดตั้งเสียบปลั๊กแล้วกดเพิ่มเครื่องในจอดูแลก่อน"));
   }
-  const sub = await env.DB.prepare(
-    "SELECT bed_id, status, nickname FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1"
+
+  // If user clicked "Add new bed"
+  if (action === "add") {
+    return page(bindHtml(user.display_name, boards, "", true));
+  }
+
+  // Fetch ALL subscriptions for this user
+  const subsRes = await env.DB.prepare(
+    "SELECT bed_id, status, nickname FROM subscriptions WHERE user_id = ? ORDER BY created_at ASC"
   )
     .bind(user.user_id)
-    .first();
-  if (sub && sub.bed_id) {
-    return page(familyBedViewHtml(user, sub.bed_id, sub.nickname || "", env));
+    .all();
+  const subs = subsRes.results || [];
+
+  if (!subs.length) {
+    return page(bindHtml(user.display_name, boards));
   }
-  return page(bindHtml(user.display_name, boards));
+
+  // Determine active bed: from query param or the first bed
+  let activeBedId = qBed && subs.some((s) => s.bed_id === qBed) ? qBed : subs[0].bed_id;
+  const activeSub = subs.find((s) => s.bed_id === activeBedId) || subs[0];
+
+  // Fetch bed config for active bed (to get calibration offsets)
+  const cfg = await getBedConfig(env, activeBedId);
+
+  return page(familyBedViewHtml(user, activeSub.bed_id, activeSub.nickname || "", env, subs, cfg));
 }
 
 async function handleCallback(env, url) {
@@ -271,17 +331,18 @@ async function handleCallback(env, url) {
 
   // If OAuth state came from QR code scan (e.g. state=bind:bed-01)
   const state = url.searchParams.get("state") || "";
+  let targetRedirect = "/";
   if (state.startsWith("bind:")) {
     const autoBed = normalizeBed(state.slice(5));
     if (autoBed) {
       const boards = await listBoards(env);
       if (boards.includes(autoBed)) {
-        await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(me.userId).run();
         await env.DB.prepare(
-          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '') ON CONFLICT(user_id, bed_id) DO NOTHING"
         )
           .bind(me.userId, autoBed, now)
           .run();
+        targetRedirect = `/?bed=${autoBed}`;
       }
     }
   }
@@ -289,7 +350,7 @@ async function handleCallback(env, url) {
   return new Response(null, {
     status: 302,
     headers: {
-      Location: "/",
+      Location: targetRedirect,
       "Set-Cookie": `${FAMILY_COOKIE}=${me.userId}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`,
     },
   });
@@ -306,14 +367,15 @@ async function handleBind(request, env) {
   const nickname = String(form.get("nickname") || "").trim().slice(0, 40);
 
   if (!bed || !boards.includes(bed)) {
-    return page(bindHtml(user.display_name, boards, "ไม่พบรหัสเครื่อง (Credential) นี้ กรุณาตรวจสอบรหัสบนตัวเครื่องหรือสแกน QR Code ประจำเครื่อง"));
+    return page(bindHtml(user.display_name, boards, "ไม่พบรหัสเครื่อง (Credential) นี้ กรุณาตรวจสอบรหัสบนตัวเครื่องหรือสแกน QR Code ประจำเครื่อง", true));
   }
   const now = new Date().toISOString();
 
-  // Device Credential Match -> Instant approved access!
-  await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
+  // Device Credential Match -> Multi-bed supported: DO NOT delete other beds!
   await env.DB.prepare(
-    "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', ?)"
+    `INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname)
+     VALUES (?, ?, ?, 'approved', ?)
+     ON CONFLICT(user_id, bed_id) DO UPDATE SET nickname = excluded.nickname`
   )
     .bind(user.user_id, bed, now, nickname)
     .run();
@@ -326,10 +388,10 @@ async function handleBind(request, env) {
   await sendLinePush(
     env,
     user.user_id,
-    `✅ เชื่อมต่อเตียง [${bedLabel}] เรียบร้อยแล้ว!\n\nแตะเมนูใน LINE หรือคลิกลิงก์ด้านล่างเพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/`
+    `✅ เชื่อมต่อเตียง [${bedLabel}] เรียบร้อยแล้ว!\n\nแตะเมนูใน LINE หรือคลิกลิงก์ด้านล่างเพื่อเปิดดูสดได้ทันที:\n👉 ${baseUrl}/?bed=${bed}`
   );
 
-  return Response.redirect(new URL("/", request.url).toString(), 302);
+  return Response.redirect(new URL(`/?bed=${bed}`, request.url).toString(), 302);
 }
 
 async function handleUpdateNickname(request, env) {
@@ -355,8 +417,96 @@ async function handleUnbind(request, env) {
   if (!user) {
     return Response.redirect(new URL("/login", request.url).toString(), 302);
   }
-  await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
-  return Response.redirect(new URL("/", request.url).toString(), 302);
+  const url = new URL(request.url);
+  const bed = normalizeBed(url.searchParams.get("bed") || url.searchParams.get("bed_id"));
+  if (bed) {
+    await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ? AND bed_id = ?").bind(user.user_id, bed).run();
+  } else {
+    await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(user.user_id).run();
+  }
+  return Response.redirect(new URL("/", request.url).origin + "/", 302);
+}
+
+async function getBedConfig(env, bedId) {
+  const defaults = {
+    bed_id: bedId,
+    hr_min: 45,
+    hr_max: 120,
+    temp_min: 28.0,
+    temp_max: 38.5,
+    breath_min: 8,
+    breath_max: 28,
+    verify_count: 5,
+    verify_sec: 10,
+    line_repeat_sec: 60,
+    hr_offset: 0.0,
+    temp_offset: 0.0,
+    breath_offset: 0.0,
+  };
+  try {
+    const row = await env.DB.prepare("SELECT * FROM bed_configs WHERE bed_id = ?").bind(bedId).first();
+    return row ? { ...defaults, ...row } : defaults;
+  } catch (err) {
+    return defaults;
+  }
+}
+
+async function saveBedConfig(env, cfg) {
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO bed_configs (
+      bed_id, hr_min, hr_max, temp_min, temp_max, breath_min, breath_max,
+      verify_count, verify_sec, line_repeat_sec, hr_offset, temp_offset, breath_offset, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(bed_id) DO UPDATE SET
+      hr_min = excluded.hr_min,
+      hr_max = excluded.hr_max,
+      temp_min = excluded.temp_min,
+      temp_max = excluded.temp_max,
+      breath_min = excluded.breath_min,
+      breath_max = excluded.breath_max,
+      verify_count = excluded.verify_count,
+      verify_sec = excluded.verify_sec,
+      line_repeat_sec = excluded.line_repeat_sec,
+      hr_offset = excluded.hr_offset,
+      temp_offset = excluded.temp_offset,
+      breath_offset = excluded.breath_offset,
+      updated_at = excluded.updated_at`
+  ).bind(
+    cfg.bed_id,
+    Number(cfg.hr_min) || 45,
+    Number(cfg.hr_max) || 120,
+    Number(cfg.temp_min) || 28.0,
+    Number(cfg.temp_max) || 38.5,
+    Number(cfg.breath_min) || 8,
+    Number(cfg.breath_max) || 28,
+    Number(cfg.verify_count) || 5,
+    Number(cfg.verify_sec) || 10,
+    Number(cfg.line_repeat_sec) || 60,
+    Number(cfg.hr_offset) || 0.0,
+    Number(cfg.temp_offset) || 0.0,
+    Number(cfg.breath_offset) || 0.0,
+    now
+  ).run();
+}
+
+async function handleGetBedConfig(request, env, url) {
+  const bedId = normalizeBed(url.searchParams.get("bed_id"));
+  if (!bedId) return json({ error: "missing bed_id" }, 400);
+  const cfg = await getBedConfig(env, bedId);
+  return json({ ok: true, config: cfg });
+}
+
+async function handleSaveBedConfig(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => ({}));
+  const bedId = normalizeBed(body.bed_id);
+  if (!bedId) return json({ error: "missing bed_id" }, 400);
+  body.bed_id = bedId;
+  await saveBedConfig(env, body);
+  return json({ ok: true, config: await getBedConfig(env, bedId) });
 }
 
 async function handleGetVitalsHistory(request, env, url) {
@@ -924,7 +1074,7 @@ async function dispatchLineAlert(payload, env) {
   const baseUrl = env.LINE_LOGIN_CALLBACK
     ? new URL(env.LINE_LOGIN_CALLBACK).origin
     : "https://quiet-health.pakiyhm.workers.dev";
-  text += `\n\n👉 ดูเตียงคนไข้สด: ${baseUrl}/`;
+  text += `\n\n👉 ดูเตียงคนไข้สด: ${baseUrl}/?bed=${deviceId}`;
 
   const targets = await targetsForBed(env, deviceId);
   if (targets.length === 0) {
@@ -1074,11 +1224,11 @@ function adminLoginHtml(error) {
 </main></body></html>`;
 }
 
-function bindHtml(name, boards, error) {
+function bindHtml(name, boards, error, canCancel = false) {
   const hint = boards.length ? boards.join(", ") : "เช่น bed-01";
   return shell(
     "เชื่อมต่อเตียงคนไข้",
-    `<h1>เชื่อมต่อเครื่องเตียง</h1>
+    `<h1>${canCancel ? "➕ ผูกเตียงเพิ่ม" : "เชื่อมต่อเครื่องเตียง"}</h1>
      <p style="color:#64748b;margin-bottom:14px">สวัสดีคุณ <strong>${escapeHtml(name || "ผู้ดูแล")}</strong></p>
      ${error ? `<p class="err">${escapeHtml(error)}</p>` : `<p style='font-size:14px;color:#334155'>ใส่รหัสประจำเครื่อง (Device Credential) หรือสแกน QR Code เพื่อเปิดดูเตียงคนไข้สดได้ทันที</p>`}
      <form method="post" action="/bind">
@@ -1092,6 +1242,7 @@ function bindHtml(name, boards, error) {
        </div>
        <p><button type="submit">🚀 เชื่อมต่อและเปิดดูเตียง</button></p>
      </form>
+     ${canCancel ? `<p style="text-align:center;margin-top:10px;"><a href="/" style="color:#64748b;font-size:14px;text-decoration:none;">← ยกเลิก กลับไปหน้าเตียงเดิม</a></p>` : ""}
      <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:12px;padding:12px;font-size:13px;color:#0369a1;margin-top:16px">
        💡 <strong>สแกน QR Code:</strong> หากมีสติกเกอร์ QR Code ติดบนตัวเครื่อง สามารถใช้กล้องมือถือสแกนเพื่อเปิดดูเตียงได้ทันทีโดยไม่ต้องพิมพ์
      </div>
@@ -1230,7 +1381,7 @@ function pendingApprovalHtml(user, bedId) {
 </html>`;
 }
 
-function familyBedViewHtml(user, bedId, nickname, env) {
+function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
   const broker = {
     url: env.MQTT_WSS_URL || "",
     username: env.MQTT_USERNAME || "",
@@ -1271,7 +1422,7 @@ function familyBedViewHtml(user, bedId, nickname, env) {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 16px;
+      margin-bottom: 12px;
     }
     .user-pill {
       display: inline-flex;
@@ -1306,6 +1457,42 @@ function familyBedViewHtml(user, bedId, nickname, env) {
       0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
       70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
       100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+    .bed-switcher {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 14px;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .bed-switcher::-webkit-scrollbar { display: none; }
+    .bed-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      background: #ffffff;
+      border: 1.5px solid var(--border);
+      color: var(--muted);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: all 0.2s;
+    }
+    .bed-tab.active {
+      background: var(--primary);
+      color: #ffffff;
+      border-color: var(--primary);
+      box-shadow: 0 4px 6px -1px rgba(2, 132, 199, 0.25);
+    }
+    .bed-tab.bed-add {
+      background: #f0f9ff;
+      color: #0369a1;
+      border: 1.5px dashed #7dd3fc;
     }
     .hero-card {
       background: var(--card-bg);
@@ -1451,6 +1638,15 @@ function familyBedViewHtml(user, bedId, nickname, env) {
       </div>
     </div>
 
+    <div class="bed-switcher">
+      ${(subs || []).map(s => `
+        <a href="/?bed=${encodeURIComponent(s.bed_id)}" class="bed-tab ${s.bed_id === bedId ? 'active' : ''}">
+          🛌 ${escapeHtml(s.nickname || s.bed_id)}
+        </a>
+      `).join("")}
+      <a href="/?action=add" class="bed-tab bed-add">➕ เพิ่มเตียง</a>
+    </div>
+
     <div class="hero-card">
       <div class="hero-title">สถานะเตียง</div>
       <div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:2px;">
@@ -1473,8 +1669,6 @@ function familyBedViewHtml(user, bedId, nickname, env) {
           <span>●</span> <span id="mainStatusText">รอสัญญาณจากเครื่อง...</span>
         </span>
       </div>
-      <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">ยังไม่ได้รับสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊ก/WiFi)</div>
-    </div>
       <div style="font-size: 12px; color: var(--muted); margin-top: 10px;" id="lastUpdateText">ยังไม่ได้รับสัญญาณจากเครื่องเตียง (ตรวจเช็คปลั๊ก/WiFi)</div>
     </div>
 
@@ -1515,9 +1709,8 @@ function familyBedViewHtml(user, bedId, nickname, env) {
 
     <div class="action-row">
       <button type="button" class="btn-action" onclick="loadHistory()">🔄 รีเฟรชกราฟ</button>
-      <form method="post" action="/unbind" style="flex:1; margin:0;" onsubmit="return confirm('ต้องการยกเลิกผูกเตียงนี้ใช่หรือไม่?');">
-        <button type="submit" class="btn-action" style="color:#ef4444; width:100%;">สลับ / เปลี่ยนเตียง</button>
-      </form>
+      <a href="/?action=add" class="btn-action" style="color:var(--primary); text-decoration:none;">➕ ผูกเตียงเพิ่ม</a>
+      <a href="/unbind?bed=${encodeURIComponent(bedId)}" class="btn-action" style="color:#ef4444; text-decoration:none;" onclick="return confirm('ต้องการยกเลิกการติดตามเตียง [${escapeHtml(nickname || bedId)}] ใช่หรือไม่?');">🗑️ เลิกติดตามเตียงนี้</a>
     </div>
 
     <div class="footer-note">
@@ -1529,6 +1722,7 @@ function familyBedViewHtml(user, bedId, nickname, env) {
   <script>
     const BED_ID = ${JSON.stringify(bedId)};
     const BROKER = ${JSON.stringify(broker)};
+    const BED_CFG = ${JSON.stringify(cfg || {})};
     let chartInstance = null;
     let lastPacketTime = 0;
 
@@ -1556,10 +1750,18 @@ function familyBedViewHtml(user, bedId, nickname, env) {
       lastPacketTime = Date.now();
 
       const presence = data[0];
-      const hr = data[2];
-      const br = data[3];
+      const rawHr = Number(data[2]);
+      const rawBr = Number(data[3]);
       const mlxOk = data[5];
-      const tRoi = data[9];
+      const rawTemp = Number(data[9]);
+
+      const hrOffset = Number(BED_CFG.hr_offset) || 0;
+      const brOffset = Number(BED_CFG.breath_offset) || 0;
+      const tempOffset = Number(BED_CFG.temp_offset) || 0;
+
+      const hr = (rawHr > 0 && Number.isFinite(rawHr)) ? Math.round(rawHr + hrOffset) : rawHr;
+      const br = (rawBr > 0 && Number.isFinite(rawBr)) ? Math.round(rawBr + brOffset) : rawBr;
+      const tRoi = (rawTemp > 0 && Number.isFinite(rawTemp)) ? (rawTemp + tempOffset) : rawTemp;
 
       document.getElementById('liveDot').className = 'live-dot dot-online';
       document.getElementById('liveStatusText').textContent = 'สด (ออนไลน์)';
@@ -1603,6 +1805,24 @@ function familyBedViewHtml(user, bedId, nickname, env) {
         setOffline('ขาดสัญญาณจากเครื่องเกิน 8 วินาที (ออฟไลน์)');
       }
     }, 2000);
+
+    // Dual-Path Edge Cloud Live Sync (Cloudflare Worker + MQTT)
+    async function syncCloudLive() {
+      try {
+        const res = await fetch('/api/bed/live?bed_id=' + encodeURIComponent(BED_ID));
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ok) {
+          if (data.status === 'online' && Array.isArray(data.vitals)) {
+            updateLive(data.vitals);
+          } else if (data.status === 'offline') {
+            setOffline('เครื่องส่งสัญญาณแจ้งปิดเครื่อง (ออฟไลน์)');
+          }
+        }
+      } catch (e) {}
+    }
+    setInterval(syncCloudLive, 1000);
+    syncCloudLive();
 
     async function loadHistory() {
       try {
@@ -1671,22 +1891,59 @@ function familyBedViewHtml(user, bedId, nickname, env) {
     // Connect MQTT if broker available
     if (typeof mqtt !== 'undefined' && BROKER && BROKER.url) {
       try {
+        let famClientId = sessionStorage.getItem('family_client_id');
+        if (!famClientId) {
+          famClientId = 'fam-' + BED_ID + '-' + Math.random().toString(16).slice(2, 6);
+          sessionStorage.setItem('family_client_id', famClientId);
+        }
         const client = mqtt.connect(BROKER.url, {
           username: BROKER.username,
           password: BROKER.password,
-          clientId: 'family-' + Math.random().toString(16).slice(2, 8),
+          clientId: famClientId,
+          protocolVersion: 4,
           clean: true,
-          reconnectPeriod: 3000
+          connectTimeout: 20000,
+          reconnectPeriod: 8000
         });
         client.on('connect', () => {
+          document.getElementById('liveDot').className = 'live-dot dot-online';
+          document.getElementById('liveStatusText').textContent = 'เชื่อมต่อแล้ว (รอข้อมูล)';
           client.subscribe('health/' + BED_ID + '/vitals');
           client.subscribe('health/' + BED_ID + '/status');
         });
+        client.on('reconnect', () => {
+          document.getElementById('liveDot').className = 'live-dot dot-offline';
+          document.getElementById('liveStatusText').textContent = 'กำลังเชื่อมต่อใหม่...';
+        });
+        client.on('offline', () => {
+          document.getElementById('liveDot').className = 'live-dot dot-offline';
+          document.getElementById('liveStatusText').textContent = 'ขาดการเชื่อมต่อ';
+        });
+        client.on('error', (err) => {
+          console.warn('MQTT err:', err);
+          document.getElementById('liveDot').className = 'live-dot dot-offline';
+          document.getElementById('liveStatusText').textContent = 'เชื่อมต่อไม่สำเร็จ';
+        });
         client.on('message', (topic, payload) => {
-          try {
-            const data = JSON.parse(payload.toString());
-            if (topic.endsWith('/vitals')) updateLive(data);
-          } catch (e) {}
+          const raw = payload.toString();
+          if (topic.endsWith('/status')) {
+            const st = raw.trim().toLowerCase();
+            if (st === 'offline') {
+              setOffline('เครื่องส่งสัญญาณแจ้งปิดเครื่อง (ออฟไลน์)');
+            } else if (st === 'online') {
+              document.getElementById('liveDot').className = 'live-dot dot-online';
+              document.getElementById('liveStatusText').textContent = 'สด (ออนไลน์)';
+            }
+            return;
+          }
+          if (topic.endsWith('/vitals')) {
+            try {
+              const data = JSON.parse(raw);
+              updateLive(data);
+            } catch (e) {
+              console.warn('Parse vitals error:', e);
+            }
+          }
         });
       } catch (e) {
         console.warn('MQTT err:', e);
@@ -1761,10 +2018,14 @@ async function handleLineWebhook(request, env) {
       const possibleBed = match ? normalizeBed(match[0]) : "";
 
       if (possibleBed && boards.includes(possibleBed)) {
-        await env.DB.prepare("DELETE FROM subscriptions WHERE user_id = ?").bind(userId).run();
         await env.DB.prepare(
-          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '')"
+          "INSERT INTO subscriptions (user_id, bed_id, created_at, status, nickname) VALUES (?, ?, ?, 'approved', '') ON CONFLICT(user_id, bed_id) DO NOTHING"
         ).bind(userId, possibleBed, now).run();
+
+        const allBeds = await env.DB.prepare(
+          "SELECT bed_id, nickname FROM subscriptions WHERE user_id = ? ORDER BY created_at ASC"
+        ).bind(userId).all();
+        const bedListStr = (allBeds.results || []).map(b => b.nickname ? `${b.nickname} (${b.bed_id})` : b.bed_id).join(", ");
 
         if (replyToken && env.LINE_CHANNEL_ACCESS_TOKEN) {
           await fetch("https://api.line.me/v2/bot/message/reply", {
@@ -1778,7 +2039,7 @@ async function handleLineWebhook(request, env) {
               messages: [
                 {
                   type: "text",
-                  text: `✅ ผูกเตียง ${possibleBed} สำเร็จเรียบร้อยแล้วครับ!\n\nระบบจะส่งการแจ้งเตือนฉุกเฉินมาที่ห้องแชทนี้ทันทีเมื่อชีพจรหรืออุณหภูมิผิดปกติ\n\n👉 เปิดดูเตียงสด: https://quiet-health.pakiyhm.workers.dev/`,
+                  text: `✅ ผูกเตียง ${possibleBed} สำเร็จเรียบร้อยแล้วครับ!\n\n📋 เตียงที่คุณดูแลอยู่ตอนนี้: ${bedListStr}\n\nระบบจะส่งการแจ้งเตือนฉุกเฉินมาที่ห้องแชทนี้ทันทีเมื่อตรวจพบความผิดปกติ\n\n👉 ดูเตียงสด: https://quiet-health.pakiyhm.workers.dev/?bed=${possibleBed}`,
                 },
               ],
             }),
@@ -1825,3 +2086,702 @@ async function handleLineWebhook(request, env) {
   }
   return new Response("OK", { status: 200 });
 }
+
+const liveVitalsMemoryCache = {};
+
+async function handlePostBedLive(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const bedId = normalizeBed(body.bed_id);
+  if (!bedId) {
+    return json({ error: "missing bed_id" }, 400);
+  }
+  const status = body.status === "offline" ? "offline" : "online";
+  const vitals = body.vitals || null;
+  const now = Date.now();
+  const entry = {
+    bed_id: bedId,
+    vitals: vitals,
+    status: status,
+    updated_at: now
+  };
+  liveVitalsMemoryCache[bedId] = entry;
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO bed_live (bed_id, status, vitals, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(bed_id) DO UPDATE SET
+         status = excluded.status,
+         vitals = excluded.vitals,
+         updated_at = excluded.updated_at`
+    ).bind(bedId, status, JSON.stringify(vitals), now).run();
+  } catch (err) {
+    console.error("D1 bed_live write err:", err);
+  }
+
+  return json({ ok: true, bed_id: bedId, status: entry.status });
+}
+
+async function handleGetBedLive(request, env, url) {
+  const bedId = normalizeBed(url.searchParams.get("bed_id") || url.searchParams.get("bed"));
+  if (!bedId) {
+    return json({ error: "missing bed_id" }, 400);
+  }
+  const now = Date.now();
+  let entry = liveVitalsMemoryCache[bedId];
+  if (!entry || (now - entry.updated_at > 12000)) {
+    try {
+      const row = await env.DB.prepare("SELECT status, vitals, updated_at FROM bed_live WHERE bed_id = ?").bind(bedId).first();
+      if (row) {
+        let vitals = null;
+        try { vitals = JSON.parse(row.vitals); } catch (e) {}
+        entry = {
+          bed_id: bedId,
+          status: row.status,
+          vitals: vitals,
+          updated_at: Number(row.updated_at)
+        };
+        liveVitalsMemoryCache[bedId] = entry;
+      }
+    } catch (e) {}
+  }
+
+  if (!entry || (now - entry.updated_at > 15000) || entry.status === "offline") {
+    return json({ ok: true, bed_id: bedId, status: "offline", vitals: null, age_ms: entry ? now - entry.updated_at : null });
+  }
+
+  return json({
+    ok: true,
+    bed_id: bedId,
+    status: entry.status,
+    vitals: entry.vitals,
+    age_ms: now - entry.updated_at
+  });
+}
+
+async function handleSimulatorPage(request, env) {
+  const broker = {
+    url: env.MQTT_WSS_URL || "",
+    username: env.MQTT_USERNAME || "",
+    password: env.MQTT_PASSWORD || "",
+  };
+  const cfg = await getBedConfig(env, "bed-02");
+  const alertKey = env.ALERT_HOOK_KEY || "ab327effd06e6f751bed1a67ffa94e31";
+  return new Response(simulatorPageHtml(broker, cfg, alertKey), {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
+function simulatorPageHtml(broker, cfg, alertKey) {
+  return `<!doctype html>
+<html lang="th" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>กล่องจำลองเสมือน (ESP32-C6) — bed-02 | Quiet Health</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="/dash/mqtt.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans Thai", system-ui, sans-serif;
+      min-height: 100vh;
+      padding: 16px;
+    }
+    .device-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 10px 25px -5px rgba(0,0,0,0.5);
+    }
+    .mono { font-family: "JetBrains Mono", monospace; }
+    .badge-fsm { font-size: 13px; font-weight: 700; padding: 6px 12px; border-radius: 8px; }
+    .console-box {
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 12px;
+      height: 240px;
+      overflow-y: auto;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #38bdf8;
+    }
+    .console-line-tx { color: #4ade80; }
+    .console-line-alert { color: #f87171; font-weight: bold; }
+    .console-line-warn { color: #fbbf24; }
+    .console-line-info { color: #94a3b8; }
+    .slider-val { font-size: 26px; font-weight: 700; }
+    .range-input { accent-color: #38bdf8; }
+    .pulse-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #4ade80;
+      box-shadow: 0 0 8px #4ade80;
+    }
+    .pulse-dot.off { background: #ef4444; box-shadow: none; }
+  </style>
+</head>
+<body>
+  <div class="container" style="max-width: 900px;">
+    
+    <!-- Top Header -->
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+      <div>
+        <h4 class="mb-0 fw-bold d-flex align-items-center gap-2">
+          <i class="bi bi-cpu text-info"></i>
+          <span>บอร์ดจำลองฮาร์ดแวร์เสมือน</span>
+          <span class="badge bg-primary mono">bed-02</span>
+        </h4>
+        <small class="text-secondary">เลียนแบบเฟิร์มแวร์ XIAO ESP32-C6 + เรดาร์ mmWave + MLX90640 จริงทุกประการ (แยกอิสระ ไม่แตะ bed-01)</small>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="/?bed=bed-02" target="_blank" class="btn btn-sm btn-outline-info">
+          <i class="bi bi-phone me-1"></i>ดูจอมือถือ (bed-02)
+        </a>
+        <a href="/admin" target="_blank" class="btn btn-sm btn-outline-secondary">
+          <i class="bi bi-speedometer2 me-1"></i>จอดูแล (Admin)
+        </a>
+      </div>
+    </div>
+
+    <!-- Hardware Status Bar -->
+    <div class="device-card p-3 mb-3">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-3">
+        <div class="d-flex align-items-center gap-3">
+          <button class="btn btn-sm btn-success" id="btnPower" onclick="togglePower()">
+            <i class="bi bi-power me-1"></i><span id="powerText">ไฟเลี้ยงบอร์ด: เปิด (ON)</span>
+          </button>
+          <div class="d-flex align-items-center gap-2 small">
+            <span class="pulse-dot" id="dotMqtt"></span>
+            <span id="textMqtt" class="text-muted">กำลังเชื่อมต่อ HiveMQ Cloud...</span>
+          </div>
+        </div>
+        <div class="d-flex align-items-center gap-2">
+          <span class="text-secondary small">FSM State:</span>
+          <span id="badgeFsm" class="badge bg-success badge-fsm">ST_NORMAL</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Thresholds from Cloud -->
+    <div class="device-card p-3 mb-3 border-secondary">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <span class="text-secondary small fw-bold"><i class="bi bi-cloud-arrow-down me-1"></i>เกณฑ์แจ้งเตือนปัจจุบัน (รับจาก Cloud D1 / MQTT):</span>
+        <span class="badge bg-dark border text-info" id="thVerifyNote">ตรวจซ้ำ 5 ครั้ง (10 วินาที)</span>
+      </div>
+      <div class="row g-2 text-center small mono text-light">
+        <div class="col-4 p-2 bg-dark rounded border border-secondary">
+          <span class="text-danger fw-bold">หัวใจ:</span> <span id="thHr">45 - 120</span> BPM
+        </div>
+        <div class="col-4 p-2 bg-dark rounded border border-secondary">
+          <span class="text-warning fw-bold">อุณหภูมิ:</span> <span id="thTemp">28.0 - 38.5</span> °C
+        </div>
+        <div class="col-4 p-2 bg-dark rounded border border-secondary">
+          <span class="text-info fw-bold">การหายใจ:</span> <span id="thBr">8 - 28</span> ครั้ง/น.
+        </div>
+      </div>
+    </div>
+
+    <!-- Sensor Controls -->
+    <div class="device-card p-4 mb-3">
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <h5 class="mb-0 fw-bold"><i class="bi bi-sliders me-2 text-info"></i>ปรับแต่งค่าเซ็นเซอร์สด (Sensor Knobs)</h5>
+        <button class="btn btn-sm btn-outline-warning" onclick="resetToNormal()">
+          <i class="bi bi-arrow-counterclockwise me-1"></i>คืนค่าปกติทั้งหมด
+        </button>
+      </div>
+
+      <!-- Presence Switch -->
+      <div class="p-3 bg-dark rounded border border-secondary mb-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div>
+          <span class="fw-bold d-block"><i class="bi bi-person-standing me-1 text-success"></i>เซ็นเซอร์เรดาร์ตรวจคน (Presence):</span>
+          <small class="text-secondary" id="distNote">คนนอนบนเตียง ระยะตรวจจับ: 60.5 cm</small>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-outline-success active" id="btnPr1" onclick="setPresence(1)">🛌 มีคนนอน (60 cm)</button>
+          <button type="button" class="btn btn-outline-secondary" id="btnPr0" onclick="setPresence(0)">🛏️ เตียงว่าง (ไม่มีคน)</button>
+        </div>
+      </div>
+
+      <div class="row g-3">
+        <!-- Heart Rate -->
+        <div class="col-md-4">
+          <div class="p-3 bg-dark rounded border border-secondary h-100">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <label class="form-label mb-0 small text-danger fw-bold"><i class="bi bi-heart-pulse-fill me-1"></i>หัวใจ (HR)</label>
+              <span class="text-secondary small">BPM</span>
+            </div>
+            <div class="text-center my-2">
+              <span class="slider-val text-danger" id="valHrText">72</span>
+            </div>
+            <input type="range" class="form-range range-input mb-2" id="rngHr" min="30" max="200" value="72" oninput="onRangeChange('hr', this.value)">
+            <div class="btn-group btn-group-sm w-100">
+              <button class="btn btn-outline-secondary" onclick="setVal('hr', 72)">72 ปกติ</button>
+              <button class="btn btn-outline-danger" onclick="setVal('hr', 135)">135 เต้นเร็ว</button>
+              <button class="btn btn-outline-warning" onclick="setVal('hr', 40)">40 เต้นช้า</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Temperature -->
+        <div class="col-md-4">
+          <div class="p-3 bg-dark rounded border border-secondary h-100">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <label class="form-label mb-0 small text-warning fw-bold"><i class="bi bi-thermometer-half me-1"></i>ความร้อน (Temp)</label>
+              <span class="text-secondary small">°C</span>
+            </div>
+            <div class="text-center my-2">
+              <span class="slider-val text-warning" id="valTempText">36.5</span>
+            </div>
+            <input type="range" class="form-range range-input mb-2" id="rngTemp" min="25.0" max="42.0" step="0.1" value="36.5" oninput="onRangeChange('temp', this.value)">
+            <div class="btn-group btn-group-sm w-100">
+              <button class="btn btn-outline-secondary" onclick="setVal('temp', 36.5)">36.5 ปกติ</button>
+              <button class="btn btn-outline-danger" onclick="setVal('temp', 39.2)">39.2 ไข้สูง</button>
+              <button class="btn btn-outline-info" onclick="setVal('temp', 26.5)">26.5 ตัวเย็น</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Respiration -->
+        <div class="col-md-4">
+          <div class="p-3 bg-dark rounded border border-secondary h-100">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <label class="form-label mb-0 small text-info fw-bold"><i class="bi bi-lungs-fill me-1"></i>การหายใจ (BR)</label>
+              <span class="text-secondary small">ครั้ง/นาที</span>
+            </div>
+            <div class="text-center my-2">
+              <span class="slider-val text-info" id="valBrText">16</span>
+            </div>
+            <input type="range" class="form-range range-input mb-2" id="rngBr" min="0" max="50" value="16" oninput="onRangeChange('br', this.value)">
+            <div class="btn-group btn-group-sm w-100">
+              <button class="btn btn-outline-secondary" onclick="setVal('br', 16)">16 ปกติ</button>
+              <button class="btn btn-outline-danger" onclick="setVal('br', 32)">32 หอบเร็ว</button>
+              <button class="btn btn-outline-secondary" onclick="setVal('br', 0)">0 ไม่หายใจ</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Delta Evaluation Hint -->
+      <div class="mt-3 p-2 bg-dark rounded border border-secondary text-center small" id="deltaNotice">
+        <span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่าอยู่ในเกณฑ์ปกติ (ST_NORMAL)</span>
+      </div>
+    </div>
+
+    <!-- Serial Monitor (UART 115200) -->
+    <div class="device-card p-3 mb-4">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <span class="small fw-bold mono text-secondary"><i class="bi bi-terminal me-1"></i>Serial Monitor (UART 115200 baud)</span>
+        <button class="btn btn-sm btn-outline-secondary py-0 px-2 small" onclick="clearConsole()">ล้างหน้าจอ</button>
+      </div>
+      <div class="console-box" id="serialConsole"></div>
+    </div>
+
+  </div>
+
+  <script>
+    const DEVICE_ID = "bed-02";
+    const BROKER = ${JSON.stringify(broker)};
+    let TH = ${JSON.stringify(cfg || {})};
+    const ALERT_KEY = ${JSON.stringify(alertKey)};
+
+    // State Variables
+    let isPowerOn = true;
+    let targetPresence = 1;
+    let targetHr = 72;
+    let targetTemp = 36.5;
+    let targetBr = 16;
+    let tickCount = 0;
+
+    // FSM State Machine (Matches C++ firmware enum AlertState)
+    let fsmState = "NORMAL"; // "NORMAL" | "PENDING" | "ALERTING"
+    let abnormalCount = 0;
+    let enteredMs = 0;
+    let lastLineMs = 0;
+    let lastReasons = "";
+
+    function log(msg, type = "info") {
+      const el = document.getElementById("serialConsole");
+      if (!el) return;
+      const time = new Date().toTimeString().split(" ")[0] + "." + String(Date.now() % 1000).padStart(3, "0");
+      const d = document.createElement("div");
+      if (type === "tx") d.className = "console-line-tx";
+      else if (type === "alert") d.className = "console-line-alert";
+      else if (type === "warn") d.className = "console-line-warn";
+      else d.className = "console-line-info";
+      d.textContent = \`[\${time}] [\${DEVICE_ID}] \${msg}\`;
+      el.appendChild(d);
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function clearConsole() {
+      const el = document.getElementById("serialConsole");
+      if (el) el.innerHTML = "";
+    }
+
+    // Connect MQTT via WSS
+    let mqttClient = null;
+
+    function initMqttClient() {
+      if (mqttClient) {
+        try { mqttClient.end(true); } catch (e) {}
+        mqttClient = null;
+      }
+      if (!isPowerOn) return;
+
+      let simClientId = sessionStorage.getItem("sim_client_id");
+      if (!simClientId) {
+        simClientId = "sim-" + DEVICE_ID + "-" + Math.random().toString(16).slice(2, 6);
+        sessionStorage.setItem("sim_client_id", simClientId);
+      }
+      log("Connecting to HiveMQ Cloud (clientId: " + simClientId + ")...", "info");
+
+      try {
+        mqttClient = mqtt.connect(BROKER.url, {
+          username: BROKER.username,
+          password: BROKER.password,
+          clientId: simClientId,
+          protocolVersion: 4,
+          clean: true,
+          keepalive: 30,
+          connectTimeout: 20000,
+          reconnectPeriod: 8000
+        });
+
+        mqttClient.on("connect", () => {
+          document.getElementById("dotMqtt").className = "pulse-dot";
+          document.getElementById("textMqtt").textContent = "HiveMQ Cloud: เชื่อมต่อแล้ว (ONLINE)";
+          log("✅ MQTT connected! Publishing device status: online", "tx");
+          mqttClient.publish("health/" + DEVICE_ID + "/status", "online", { retain: true });
+          mqttClient.subscribe("health/" + DEVICE_ID + "/config");
+          log("Subscribed to: health/" + DEVICE_ID + "/config", "info");
+        });
+
+        mqttClient.on("message", (topic, payload) => {
+          if (topic.endsWith("/config")) {
+            try {
+              const newCfg = JSON.parse(payload.toString());
+              TH = { ...TH, ...newCfg };
+              updateThresholdDisplay();
+              log("📥 Received updated config from Cloud: " + JSON.stringify(newCfg), "warn");
+            } catch (e) {}
+          }
+        });
+
+        mqttClient.on("offline", () => {
+          document.getElementById("dotMqtt").className = "pulse-dot off";
+          document.getElementById("textMqtt").textContent = "HiveMQ Cloud: ขาดการเชื่อมต่อ (OFFLINE)";
+        });
+
+        mqttClient.on("reconnect", () => {
+          log("กำลังพยายามเชื่อมต่อใหม่...", "info");
+        });
+
+        mqttClient.on("error", (err) => {
+          log("MQTT Error: " + err.message, "warn");
+        });
+      } catch (err) {
+        log("MQTT init failed: " + err.message, "warn");
+      }
+    }
+
+    if (typeof mqtt !== "undefined" && BROKER && BROKER.url) {
+      initMqttClient();
+    } else {
+      log("MQTT.js or BROKER.url not available", "warn");
+    }
+
+    function updateThresholdDisplay() {
+      const hrMin = Number(TH.hr_min) || 45;
+      const hrMax = Number(TH.hr_max) || 120;
+      const tempMin = Number(TH.temp_min) || 28.0;
+      const tempMax = Number(TH.temp_max) || 38.5;
+      const brMin = Number(TH.breath_min) || 8;
+      const brMax = Number(TH.breath_max) || 28;
+      const vCount = Number(TH.verify_count) || 5;
+      const vSec = Number(TH.verify_sec) || 10;
+
+      document.getElementById("thHr").textContent = \`\${hrMin} - \${hrMax}\`;
+      document.getElementById("thTemp").textContent = \`\${tempMin.toFixed(1)} - \${tempMax.toFixed(1)}\`;
+      document.getElementById("thBr").textContent = \`\${brMin} - \${brMax}\`;
+      document.getElementById("thVerifyNote").textContent = \`ตรวจซ้ำ \${vCount} ครั้ง (\${vSec} วินาที)\`;
+    }
+
+    function togglePower() {
+      isPowerOn = !isPowerOn;
+      const btn = document.getElementById("btnPower");
+      const text = document.getElementById("powerText");
+      if (isPowerOn) {
+        btn.className = "btn btn-sm btn-success";
+        text.textContent = "ไฟเลี้ยงบอร์ด: เปิด (ON)";
+        log("⚡ Board powered ON. Connecting...", "info");
+        fetch("/api/bed/live", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bed_id: DEVICE_ID, status: "online", vitals: null })
+        }).catch(() => {});
+        initMqttClient();
+      } else {
+        btn.className = "btn btn-sm btn-danger";
+        text.textContent = "ไฟเลี้ยงบอร์ด: ปิด (OFF)";
+        fetch("/api/bed/live", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bed_id: DEVICE_ID, status: "offline", vitals: null })
+        }).catch(() => {});
+        if (mqttClient) {
+          mqttClient.publish("health/" + DEVICE_ID + "/status", "offline", { retain: true });
+          setTimeout(() => {
+            try { mqttClient.end(true); } catch (e) {}
+            mqttClient = null;
+          }, 300);
+        }
+        log("🔌 Board powered OFF. Clean disconnected.", "warn");
+        document.getElementById("badgeFsm").className = "badge bg-secondary badge-fsm";
+        document.getElementById("badgeFsm").textContent = "OFFLINE";
+        document.getElementById("dotMqtt").className = "pulse-dot off";
+        document.getElementById("textMqtt").textContent = "ไฟบอร์ดปิดอยู่ (OFFLINE)";
+      }
+    }
+
+    function setPresence(val) {
+      targetPresence = val ? 1 : 0;
+      document.getElementById("btnPr1").className = targetPresence ? "btn btn-outline-success active" : "btn btn-outline-secondary";
+      document.getElementById("btnPr0").className = !targetPresence ? "btn btn-outline-danger active" : "btn btn-outline-secondary";
+      document.getElementById("distNote").textContent = targetPresence ? "คนนอนบนเตียง ระยะตรวจจับ: 60.5 cm" : "เตียงว่าง ไม่มีคนบนเตียง ระยะ: 0 cm";
+      log("mmWave Radar set: " + (targetPresence ? "Occupied (60.5 cm)" : "Empty bed (0 cm)"), "info");
+    }
+
+    function setVal(type, val) {
+      if (type === "hr") {
+        targetHr = Number(val);
+        document.getElementById("rngHr").value = targetHr;
+        document.getElementById("valHrText").textContent = targetHr;
+      } else if (type === "temp") {
+        targetTemp = Number(val);
+        document.getElementById("rngTemp").value = targetTemp;
+        document.getElementById("valTempText").textContent = targetTemp.toFixed(1);
+      } else if (type === "br") {
+        targetBr = Number(val);
+        document.getElementById("rngBr").value = targetBr;
+        document.getElementById("valBrText").textContent = targetBr;
+      }
+      log(\`Set \${type.toUpperCase()}: \${val}\`, "info");
+    }
+
+    function onRangeChange(type, val) {
+      if (type === "hr") {
+        targetHr = Number(val);
+        document.getElementById("valHrText").textContent = targetHr;
+      } else if (type === "temp") {
+        targetTemp = Number(val);
+        document.getElementById("valTempText").textContent = Number(val).toFixed(1);
+      } else if (type === "br") {
+        targetBr = Number(val);
+        document.getElementById("valBrText").textContent = targetBr;
+      }
+    }
+
+    function resetToNormal() {
+      targetPresence = 1;
+      targetHr = 72;
+      targetTemp = 36.5;
+      targetBr = 16;
+      setPresence(1);
+      setVal("hr", 72);
+      setVal("temp", 36.5);
+      setVal("br", 16);
+      log("Reset all sensors to NORMAL baseline (72 / 36.5 / 16)", "info");
+    }
+
+    // Main Hardware Loop: runs every 1000ms
+    setInterval(stepHardware, 1000);
+
+    function stepHardware() {
+      if (!isPowerOn) return;
+      tickCount++;
+
+      let hr = targetHr;
+      let temp = targetTemp;
+      let br = targetBr;
+      let dist = targetPresence ? 60.5 : 0;
+      let presence = targetPresence;
+      let valid = presence ? 1 : 0;
+
+      // Realistic sine variation
+      if (presence === 1) {
+        if (hr > 0) hr = Math.round(hr + Math.sin(tickCount * 0.1) * 1.5 + (Math.random() - 0.5));
+        if (br > 0) br = Math.round(br + Math.sin(tickCount * 0.08) * 0.8 + (Math.random() - 0.5));
+        if (temp > 0) temp = Number((temp + Math.sin(tickCount * 0.03) * 0.05).toFixed(1));
+        dist = Number((60.5 + Math.random() * 0.4).toFixed(1));
+      } else {
+        hr = 0;
+        br = 0;
+        temp = 28.0;
+      }
+
+      // 1. Dual-Path TX:
+      // [presence, distance_cm, hr, br, valid, mlx_ok, t_min, t_max, t_avg, t_roi, hot_n, heat_span]
+      const packet = [
+        presence, dist, hr, br, valid, 1, 31.5,
+        Number((temp + 0.8).toFixed(1)), 35.2, temp,
+        presence ? 45 : 0, presence ? 3.5 : 0.5
+      ];
+
+      // Path A: MQTT Push
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.publish("health/" + DEVICE_ID + "/vitals", JSON.stringify(packet));
+      }
+
+      // Path B: Direct Cloudflare Workers Edge Live Sync
+      fetch("/api/bed/live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bed_id: DEVICE_ID, status: "online", vitals: packet })
+      }).catch(() => {});
+
+      log(\`TX vitals -> [pr:\${presence}, hr:\${hr}, br:\${br}, temp:\${temp}°C, dist:\${dist}cm]\` + (mqttClient && mqttClient.connected ? " (MQTT+Edge)" : " (Edge Sync)"), "tx");
+
+      // 2. FSM Logic
+      stepFsm(hr, temp, br, presence);
+    }
+
+    function stepFsm(hr, temp, br, presence) {
+      const hrMin = Number(TH.hr_min) || 45;
+      const hrMax = Number(TH.hr_max) || 120;
+      const tempMin = Number(TH.temp_min) || 28.0;
+      const tempMax = Number(TH.temp_max) || 38.5;
+      const brMin = Number(TH.breath_min) || 8;
+      const brMax = Number(TH.breath_max) || 28;
+      const verifyCount = Number(TH.verify_count) || 5;
+      const verifySec = Number(TH.verify_sec) || 10;
+      const repeatSec = Number(TH.line_repeat_sec) || 60;
+
+      const reasons = [];
+      if (presence === 1) {
+        if (hr > 0 && hr < hrMin) reasons.push(\`HR_LOW (\${hr} < \${hrMin})\`);
+        if (hr > 0 && hr > hrMax) reasons.push(\`HR_HIGH (\${hr} > \${hrMax})\`);
+        if (temp > 0 && temp < tempMin) reasons.push(\`TEMP_LOW (\${temp} < \${tempMin})\`);
+        if (temp > 0 && temp > tempMax) reasons.push(\`TEMP_HIGH (\${temp} > \${tempMax})\`);
+        if (br > 0 && br < brMin) reasons.push(\`BR_LOW (\${br} < \${brMin})\`);
+        if (br > 0 && br > brMax) reasons.push(\`BR_HIGH (\${br} > \${brMax})\`);
+      }
+
+      const trigger = reasons.length > 0;
+      const deltaNotice = document.getElementById("deltaNotice");
+      const badgeFsm = document.getElementById("badgeFsm");
+
+      if (trigger) {
+        lastReasons = reasons.join(", ");
+        if (fsmState === "NORMAL") {
+          fsmState = "PENDING";
+          abnormalCount = 1;
+          enteredMs = Date.now();
+          badgeFsm.className = "badge bg-warning text-dark badge-fsm";
+          badgeFsm.textContent = \`ST_PENDING (1/\${verifyCount})\`;
+          deltaNotice.innerHTML = \`<span class="text-warning fw-bold">⚠️ พบค่าผิดเกณฑ์: \${lastReasons} (ตรวจซ้ำ 1/\${verifyCount})</span>\`;
+          log(\`[FSM] ST_NORMAL -> ST_PENDING (n=1) |\${lastReasons}\`, "warn");
+        } else if (fsmState === "PENDING") {
+          abnormalCount++;
+          const elapsedSec = Math.round((Date.now() - enteredMs) / 1000);
+          badgeFsm.className = "badge bg-warning text-dark badge-fsm";
+          badgeFsm.textContent = \`ST_PENDING (\${abnormalCount}/\${verifyCount})\`;
+          deltaNotice.innerHTML = \`<span class="text-warning fw-bold">⚠️ ตรวจซ้ำต่อเนื่อง: \${lastReasons} (\${abnormalCount}/\${verifyCount} ครั้ง, \${elapsedSec}s)</span>\`;
+          log(\`[FSM] ST_PENDING n=\${abnormalCount}/\${verifyCount} (\${elapsedSec}s) |\${lastReasons}\`, "warn");
+
+          if (abnormalCount >= verifyCount || elapsedSec >= verifySec) {
+            fsmState = "ALERTING";
+            lastLineMs = Date.now();
+            badgeFsm.className = "badge bg-danger badge-fsm animate-pulse";
+            badgeFsm.textContent = "🚨 ST_ALERTING";
+            deltaNotice.innerHTML = \`<span class="badge bg-danger p-2 fs-6">🚨 ส่งแจ้งเตือนฉุกเฉินเข้า LINE เรียบร้อย! (\${lastReasons})</span>\`;
+            log(\`[FSM] 🚨 ST_PENDING -> ST_ALERTING (n=\${abnormalCount}) -> DISPATCHING LINE ALERT!\`, "alert");
+            sendLineAlert("ENTER", lastReasons, hr, temp, br, abnormalCount);
+          }
+        } else if (fsmState === "ALERTING") {
+          const elapsedRepeat = Math.round((Date.now() - lastLineMs) / 1000);
+          deltaNotice.innerHTML = \`<span class="text-danger fw-bold">🚨 กำลังแจ้งเตือน ALERTING | ส่งไลน์ซ้ำในอีก \${Math.max(0, repeatSec - elapsedRepeat)} วิ</span>\`;
+          if (elapsedRepeat >= repeatSec) {
+            lastLineMs = Date.now();
+            log(\`[FSM] 🔁 Repeating LINE alert (every \${repeatSec}s)\`, "alert");
+            sendLineAlert("REPEAT", lastReasons, hr, temp, br, abnormalCount);
+          }
+        }
+      } else {
+        // Values are within normal thresholds
+        if (fsmState === "ALERTING") {
+          fsmState = "NORMAL";
+          abnormalCount = 0;
+          badgeFsm.className = "badge bg-success badge-fsm";
+          badgeFsm.textContent = "ST_NORMAL";
+          deltaNotice.innerHTML = \`<span class="text-success fw-bold">✅ ค่าฟื้นตัวกลับมาอยู่ในเกณฑ์ปกติแล้ว: ส่งข้อความฟื้นตัวเข้า LINE เรียบร้อย</span>\`;
+          log(\`[FSM] ✅ Value recovered! ST_ALERTING -> ST_NORMAL -> DISPATCHING RECOVER TO LINE\`, "tx");
+          sendLineAlert("RECOVER", "ค่ากลับมาเป็นปกติแล้ว", hr, temp, br, 0);
+        } else if (fsmState === "PENDING") {
+          fsmState = "NORMAL";
+          abnormalCount = 0;
+          badgeFsm.className = "badge bg-success badge-fsm";
+          badgeFsm.textContent = "ST_NORMAL";
+          deltaNotice.innerHTML = \`<span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่ากลับมาปกติ (ST_NORMAL)</span>\`;
+          log("[FSM] Reading normalized before reaching threshold. Reset to ST_NORMAL", "info");
+        } else {
+          badgeFsm.className = "badge bg-success badge-fsm";
+          badgeFsm.textContent = "ST_NORMAL";
+          deltaNotice.innerHTML = \`<span class="text-success"><i class="bi bi-check-circle me-1"></i>ค่าอยู่ในเกณฑ์ปกติ (ST_NORMAL) | ชีพจร: \${hr} BPM, อุณหภูมิ: \${temp}°C</span>\`;
+        }
+      }
+    }
+
+    async function sendLineAlert(event, reasons, hr, temp, br, count) {
+      const payload = {
+        device_id: DEVICE_ID,
+        event: event,
+        state: event === "RECOVER" ? "NORMAL" : "ALERTING",
+        reasons: reasons,
+        hr: hr,
+        temp: temp,
+        br: br,
+        count: count
+      };
+
+      try {
+        const res = await fetch("/alert", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-alert-key": ALERT_KEY
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        log(\`[HTTP HOOK] POST /alert response: \${JSON.stringify(data)}\`, "alert");
+      } catch (err) {
+        log(\`[HTTP HOOK] POST /alert failed: \${err.message}\`, "warn");
+      }
+
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.publish("health/" + DEVICE_ID + "/alert", JSON.stringify(payload));
+      }
+    }
+
+    updateThresholdDisplay();
+  </script>
+</body>
+</html>`;
+}
+
