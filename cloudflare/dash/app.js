@@ -1,7 +1,7 @@
 const devices = new Map();
 const seen = new Map();
 const eventLogs = new Map();
-const OFFLINE_MS = 10000;
+const OFFLINE_MS = 20000;
 let people = [];
 let defaults = {
   hr_min: 45,
@@ -45,6 +45,9 @@ function toggleTheme() {
   const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
   html.setAttribute("data-theme", next);
   localStorage.setItem("qh-theme", next);
+  if (selectedId && adminAnalyticsCache) {
+    renderAdminChart();
+  }
 }
 
 (function initTheme() {
@@ -214,15 +217,39 @@ function ago(ms) {
   return Math.floor(s / 60) + " นาทีที่แล้ว";
 }
 
+const lastValidLockByBed = new Map();
+
 function parseVitals(data, deviceId) {
   if (Array.isArray(data)) {
+    const rawPresence = Number(data[0]) || 0;
+    const dist = Number(data[1]) || 0;
+    const hr = Number(data[2]) || 0;
+    const br = Number(data[3]) || 0;
+    const valid = Number(data[4]) || 0;
+    const hasSignal = dist > 0 && (hr > 0 || br > 0);
+    const trulyEmpty = dist <= 0 && hr <= 0 && br <= 0;
+    const now = Date.now();
+    let prev = lastValidLockByBed.get(deviceId) || { ts: 0, hr: 0, br: 0 };
+    if (trulyEmpty) {
+      prev = { ts: 0, hr: 0, br: 0 };
+      lastValidLockByBed.set(deviceId, prev);
+    } else if (hasSignal) {
+      prev = { ts: now, hr: hr > 0 ? hr : prev.hr, br: br > 0 ? br : prev.br };
+      lastValidLockByBed.set(deviceId, prev);
+    }
+    const inHold = prev.ts > 0 && (now - prev.ts < 12000);
+    const presence = (!trulyEmpty && (hasSignal || inHold || (rawPresence === 1 && valid === 1))) ? 1 : 0;
     return {
       device_id: deviceId,
-      presence: data[0],
-      distance_cm: data[1],
-      heart_rate: data[2],
-      breath_rate: data[3],
-      valid: data[4],
+      presence: presence,
+      distance_cm: presence ? dist : 0,
+      heart_rate: presence ? (hr > 0 ? hr : prev.hr) : 0,
+      breath_rate: presence ? (br > 0 ? br : prev.br) : 0,
+      raw_distance_cm: dist,
+      raw_hr: hr,
+      raw_br: br,
+      raw_temp: Number(data[9]) || 0,
+      valid: valid,
       mlx_ok: data[5],
       t_min: data[6],
       t_max: data[7],
@@ -279,7 +306,8 @@ function statusInfo(dev) {
   if (v.presence === 0) {
     return { text: "ว่าง", badge: "badge-empty", icon: "bi-person-x" };
   }
-  if (v.mlx_ok && v.t_roi != null && outOfRange(dev, "temp", Number(v.t_roi))) {
+  const calTemp = Number(v.t_roi) + (Number(dev.cfg && dev.cfg.temp_offset) || 0);
+  if (v.mlx_ok && v.t_roi != null && Number(v.t_roi) > 0 && outOfRange(dev, "temp", calTemp)) {
     return { text: "ร้อนเกิน", badge: "badge-warning", icon: "bi-thermometer-high" };
   }
   return { text: "ปกติ", badge: "badge-normal", icon: "bi-check-circle-fill" };
@@ -373,22 +401,30 @@ async function removeDevice(id) {
   if (!window.confirm("ลบเครื่องนี้ออกจากจอ? คนที่ผูกไลน์กับเครื่องนี้จะไม่ได้รับแจ้งแล้ว")) {
     return;
   }
-  const res = await fetch("/admin/api/boards/" + encodeURIComponent(id), { method: "DELETE" });
-  if (!res.ok) {
-    window.alert("ลบไม่ได้ ลองใหม่อีกครั้ง");
-    return;
+  try {
+    const res = await fetch("/admin/api/boards/" + encodeURIComponent(id) + "?_t=" + Date.now(), {
+      method: "DELETE",
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      window.alert("ลบไม่ได้ ลองใหม่อีกครั้ง (HTTP " + res.status + ")");
+      return;
+    }
+    devices.delete(id);
+    seen.delete(id);
+    const col = document.getElementById("col-" + id);
+    if (col) {
+      col.remove();
+    }
+    if (selectedId === id) {
+      closeDetailView();
+    }
+    renderUnregistered();
+    renderEmptyDash();
+    await loadBoards();
+  } catch (err) {
+    window.alert("ลบไม่สำเร็จ: " + err.message);
   }
-  devices.delete(id);
-  const col = document.getElementById("col-" + id);
-  if (col) {
-    col.remove();
-  }
-  if (selectedId === id) {
-    closeDetailView();
-  }
-  renderUnregistered();
-  renderEmptyDash();
-  loadBoards();
 }
 
 function setRowAlert(id, key, on) {
@@ -412,9 +448,13 @@ function paintCard(id) {
   const sm = document.getElementById(`sm-${id}`);
   const card = document.querySelector(`.device-card[data-id="${id}"]`);
 
-  const hr = v.heart_rate ? Number(v.heart_rate) : NaN;
-  const temp = v.mlx_ok ? Number(v.t_roi) : NaN;
-  const br = v.breath_rate ? Number(v.breath_rate) : NaN;
+  const hrOff = Number(dev.cfg && dev.cfg.hr_offset) || 0;
+  const tempOff = Number(dev.cfg && dev.cfg.temp_offset) || 0;
+  const brOff = Number(dev.cfg && dev.cfg.breath_offset) || 0;
+
+  const hr = v.presence === 1 && v.heart_rate ? Number(v.heart_rate) + hrOff : NaN;
+  const temp = v.presence === 1 && v.mlx_ok && Number(v.t_roi) > 0 ? Number(v.t_roi) + tempOff : NaN;
+  const br = v.presence === 1 && v.breath_rate ? Number(v.breath_rate) + brOff : NaN;
 
   if (hrEl) {
     hrEl.textContent = Number.isFinite(hr) ? hr.toFixed(0) : "—";
@@ -469,9 +509,13 @@ function paintDetail(id) {
     return;
   }
   const v = dev.vitals;
-  const hr = v.heart_rate ? Number(v.heart_rate) : NaN;
-  const temp = v.mlx_ok ? Number(v.t_roi) : NaN;
-  const br = v.breath_rate ? Number(v.breath_rate) : NaN;
+  const hrOff = Number(dev.cfg && dev.cfg.hr_offset) || 0;
+  const tempOff = Number(dev.cfg && dev.cfg.temp_offset) || 0;
+  const brOff = Number(dev.cfg && dev.cfg.breath_offset) || 0;
+
+  const hr = v.presence === 1 && v.heart_rate ? Number(v.heart_rate) + hrOff : NaN;
+  const temp = v.presence === 1 && v.mlx_ok && Number(v.t_roi) > 0 ? Number(v.t_roi) + tempOff : NaN;
+  const br = v.presence === 1 && v.breath_rate ? Number(v.breath_rate) + brOff : NaN;
   document.getElementById("live-hr").textContent = Number.isFinite(hr) ? hr.toFixed(0) : "—";
   document.getElementById("live-temp").textContent = Number.isFinite(temp) ? temp.toFixed(1) : "—";
   document.getElementById("live-br").textContent = Number.isFinite(br) ? br.toFixed(0) : "—";
@@ -493,8 +537,55 @@ function paintDetail(id) {
   const hint = document.getElementById("cal-hint");
   if (hint) {
     const text = offsetHint(dev.cfg);
-    hint.hidden = !text || text === "ไม่ได้ปรับเทียบ";
+    hint.hidden = false;
     hint.textContent = text;
+  }
+
+  // Raw Sensor Stream Inspector + Cloud FSM Badge
+  const rawDistEl = document.getElementById("raw-dist");
+  const rawHrEl = document.getElementById("raw-hr");
+  const rawBrEl = document.getElementById("raw-br");
+  const rawTempEl = document.getElementById("raw-temp");
+  const rawValidEl = document.getElementById("raw-valid-badge");
+  const fsmBadgeEl = document.getElementById("cloud-fsm-badge");
+
+  const rDist = v.raw_distance_cm != null ? Number(v.raw_distance_cm) : Number(v.distance_cm);
+  const rHr = v.raw_hr != null ? Number(v.raw_hr) : Number(v.heart_rate);
+  const rBr = v.raw_br != null ? Number(v.raw_br) : Number(v.breath_rate);
+  const rTemp = v.raw_temp != null ? Number(v.raw_temp) : Number(v.t_roi);
+
+  if (rawDistEl) rawDistEl.textContent = Number.isFinite(rDist) && rDist > 0 ? rDist.toFixed(1) + " cm" : "0.0 cm";
+  if (rawHrEl) rawHrEl.textContent = Number.isFinite(rHr) && rHr > 0 ? rHr.toFixed(0) + " BPM" : "0 BPM";
+  if (rawBrEl) rawBrEl.textContent = Number.isFinite(rBr) && rBr > 0 ? rBr.toFixed(0) + " /น." : "0 /น.";
+  if (rawTempEl) rawTempEl.textContent = v.mlx_ok && Number.isFinite(rTemp) && rTemp > 0 ? rTemp.toFixed(1) + " °C" : "—";
+  if (rawValidEl) {
+    if (isOffline(dev)) {
+      rawValidEl.className = "badge bg-secondary-subtle text-secondary-emphasis";
+      rawValidEl.textContent = "ออฟไลน์";
+    } else if (Number(v.valid) === 1 && rHr > 0 && rBr > 0) {
+      rawValidEl.className = "badge bg-success-subtle text-success-emphasis";
+      rawValidEl.textContent = "✅ สัญญาณเสถียร (Valid=1)";
+    } else {
+      rawValidEl.className = "badge bg-warning-subtle text-warning-emphasis";
+      rawValidEl.textContent = "⏳ รอล็อกเป้า (Valid=0)";
+    }
+  }
+  if (fsmBadgeEl) {
+    const fsmState = (dev.cloudFsm && dev.cloudFsm.state) || dev.state || "NORMAL";
+    const fsmCount = dev.cloudFsm && dev.cloudFsm.count ? ` (${dev.cloudFsm.count})` : "";
+    if (dev.cfg && dev.cfg.enabled === 0) {
+      fsmBadgeEl.className = "badge bg-secondary-subtle text-secondary-emphasis ms-1";
+      fsmBadgeEl.textContent = "ปิดแจ้งเตือน LINE";
+    } else if (fsmState === "ALERTING") {
+      fsmBadgeEl.className = "badge bg-danger text-white ms-1";
+      fsmBadgeEl.textContent = "🚨 ALERTING" + fsmCount;
+    } else if (fsmState === "PENDING") {
+      fsmBadgeEl.className = "badge bg-warning text-dark ms-1";
+      fsmBadgeEl.textContent = "⏳ PENDING" + fsmCount;
+    } else {
+      fsmBadgeEl.className = "badge bg-success-subtle text-success-emphasis ms-1";
+      fsmBadgeEl.textContent = "🟢 NORMAL";
+    }
   }
 }
 
@@ -513,7 +604,14 @@ function offsetHint(cfg) {
     fmtOffset(cfg.temp_offset, " °C"),
     fmtOffset(cfg.breath_offset, " ครั้ง/นาที"),
   ].filter(Boolean);
-  return parts.length ? "กำลังชดเชยค่า " + parts.join(" · ") : "ไม่ได้ปรับเทียบ";
+  return parts.length
+    ? "☁️ กำลังชดเชยค่าบน Cloud: " + parts.join(" · ")
+    : "☁️ ไม่ได้ตั้งค่าชดเชย (แสดงค่าดิบตรงจากเซ็นเซอร์)";
+}
+
+function numFieldOr(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function currentConfig(id, extra) {
@@ -522,23 +620,19 @@ function currentConfig(id, extra) {
   return {
     bed_id: id,
     device_id: id,
-    enabled: 1,
-    hr_min: Number(c.hr_min),
-    hr_max: Number(c.hr_max),
-    temp_min: Number(c.temp_min),
-    temp_max: Number(c.temp_max),
-    breath_min: Number(c.breath_min),
-    breath_max: Number(c.breath_max),
-    verify_count: Number(c.verify_count),
-    verify_sec: Number(c.verify_sec),
-    line_repeat_sec: Number(c.line_repeat_sec),
-    hr_offset: Number(c.hr_offset) || 0,
-    temp_offset: Number(c.temp_offset) || 0,
-    breath_offset: Number(c.breath_offset) || 0,
-    radar_min_cm: Number(c.radar_min_cm),
-    heat_span_min: Number(c.heat_span_min),
-    hot_cut: Number(c.hot_cut),
-    hot_min: Number(c.hot_min),
+    enabled: c.enabled === 0 || c.enabled === false ? 0 : 1,
+    hr_min: numFieldOr(c.hr_min, 45),
+    hr_max: numFieldOr(c.hr_max, 120),
+    temp_min: numFieldOr(c.temp_min, 28.0),
+    temp_max: numFieldOr(c.temp_max, 38.5),
+    breath_min: numFieldOr(c.breath_min, 8),
+    breath_max: numFieldOr(c.breath_max, 28),
+    verify_count: numFieldOr(c.verify_count, 5),
+    verify_sec: numFieldOr(c.verify_sec, 10),
+    line_repeat_sec: numFieldOr(c.line_repeat_sec, 60),
+    hr_offset: numFieldOr(c.hr_offset, 0),
+    temp_offset: numFieldOr(c.temp_offset, 0),
+    breath_offset: numFieldOr(c.breath_offset, 0),
   };
 }
 
@@ -546,6 +640,7 @@ async function publishConfig(id, extra) {
   const cfg = currentConfig(id, extra);
   const dev = ensureCard(id);
   dev.cfg = { ...dev.cfg, ...cfg };
+  let savedOk = false;
   try {
     const res = await fetch("/admin/api/bed/config", {
       method: "POST",
@@ -556,14 +651,37 @@ async function publishConfig(id, extra) {
     if (!res.ok || !d.ok) {
       console.error("Save config D1 failed:", d);
       window.alert("บันทึกฐานข้อมูล D1 ไม่สำเร็จ: " + (d.error || res.statusText));
+    } else {
+      savedOk = true;
+      if (d.config) {
+        dev.cfg = { ...dev.cfg, ...d.config };
+      }
     }
   } catch (err) {
     console.error("Save config D1 failed:", err);
   }
+  // Keep D1 as single source of truth; send zeroed offsets & enabled=0 to legacy MQTT boards
+  // so legacy firmware acts as a pure raw-data reporter without double offsets or duplicate alerts
   if (window.mqttClient) {
-    window.mqttClient.publish(`health/${id}/config`, JSON.stringify(cfg), { retain: true });
+    window.mqttClient.publish(
+      `health/${id}/config`,
+      JSON.stringify({
+        bed_id: id,
+        device_id: id,
+        enabled: 0,
+        hr_offset: 0,
+        temp_offset: 0,
+        breath_offset: 0,
+      }),
+      { retain: true }
+    );
+  }
+  if (selectedId === id) {
+    fillForm(id);
+    paintDetail(id);
   }
   paintCard(id);
+  return savedOk;
 }
 
 function fillForm(id) {
@@ -572,6 +690,8 @@ function fillForm(id) {
     return;
   }
   const c = dev.cfg;
+  const enEl = document.getElementById("set-enabled");
+  if (enEl) enEl.checked = c.enabled !== 0;
   document.getElementById("set-hr-min").value = c.hr_min;
   document.getElementById("set-hr-max").value = c.hr_max;
   document.getElementById("set-temp-min").value = c.temp_min;
@@ -580,11 +700,13 @@ function fillForm(id) {
   document.getElementById("set-br-max").value = c.breath_max;
   document.getElementById("set-verify-count").value = c.verify_count;
   document.getElementById("set-verify-sec").value = c.verify_sec;
-  document.getElementById("set-repeat-sec").value = c.line_repeat_sec;
-  document.getElementById("set-radar-min").value = c.radar_min_cm;
-  document.getElementById("set-heat-span").value = c.heat_span_min;
-  document.getElementById("set-hot-cut").value = c.hot_cut;
-  document.getElementById("set-hot-min").value = c.hot_min;
+  document.getElementById("set-repeat-sec").value = c.line_repeat_sec != null ? c.line_repeat_sec : 60;
+  const hrOffEl = document.getElementById("set-hr-offset");
+  const tempOffEl = document.getElementById("set-temp-offset");
+  const brOffEl = document.getElementById("set-br-offset");
+  if (hrOffEl) hrOffEl.value = Number(c.hr_offset) || 0;
+  if (tempOffEl) tempOffEl.value = Number(c.temp_offset) || 0;
+  if (brOffEl) brOffEl.value = Number(c.breath_offset) || 0;
 }
 
 function openDetailView(id) {
@@ -598,6 +720,7 @@ function openDetailView(id) {
   paintDetail(id);
   renderPeople();
   renderEventLog();
+  loadAdminAnalytics(id);
 
   fetch("/admin/api/bed/config?bed_id=" + encodeURIComponent(id))
     .then((r) => r.json())
@@ -607,6 +730,9 @@ function openDetailView(id) {
         dev.cfg = { ...dev.cfg, ...data.config };
         fillForm(id);
         paintDetail(id);
+        if (adminAnalyticsCache && selectedId === id) {
+          renderAdminChart();
+        }
       }
     })
     .catch((e) => console.error("Load D1 config err:", e));
@@ -978,69 +1104,166 @@ async function submitAddDevice(event) {
   }
 }
 
-function saveSettings(event) {
+async function saveSettings(event) {
   event.preventDefault();
   if (!selectedId) {
     return;
   }
-  publishConfig(selectedId, {
-    hr_min: Number(document.getElementById("set-hr-min").value),
-    hr_max: Number(document.getElementById("set-hr-max").value),
-    temp_min: Number(document.getElementById("set-temp-min").value),
-    temp_max: Number(document.getElementById("set-temp-max").value),
-    breath_min: Number(document.getElementById("set-br-min").value),
-    breath_max: Number(document.getElementById("set-br-max").value),
+  const hrMin = Number(document.getElementById("set-hr-min").value);
+  const hrMax = Number(document.getElementById("set-hr-max").value);
+  const tempMin = Number(document.getElementById("set-temp-min").value);
+  const tempMax = Number(document.getElementById("set-temp-max").value);
+  const brMin = Number(document.getElementById("set-br-min").value);
+  const brMax = Number(document.getElementById("set-br-max").value);
+
+  if (hrMin >= hrMax || tempMin >= tempMax || brMin >= brMax) {
+    window.alert("ค่าต่ำสุดต้องน้อยกว่าค่าสูงสุดในทุกหมวดสัญญาณชีพ");
+    return;
+  }
+
+  const enEl = document.getElementById("set-enabled");
+  const ok = await publishConfig(selectedId, {
+    enabled: enEl && !enEl.checked ? 0 : 1,
+    hr_min: hrMin,
+    hr_max: hrMax,
+    temp_min: tempMin,
+    temp_max: tempMax,
+    breath_min: brMin,
+    breath_max: brMax,
     verify_count: Number(document.getElementById("set-verify-count").value),
     verify_sec: Number(document.getElementById("set-verify-sec").value),
     line_repeat_sec: Number(document.getElementById("set-repeat-sec").value),
-    radar_min_cm: Number(document.getElementById("set-radar-min").value),
-    heat_span_min: Number(document.getElementById("set-heat-span").value),
-    hot_cut: Number(document.getElementById("set-hot-cut").value),
-    hot_min: Number(document.getElementById("set-hot-min").value),
+    hr_offset: Number(document.getElementById("set-hr-offset").value) || 0,
+    temp_offset: Number(document.getElementById("set-temp-offset").value) || 0,
+    breath_offset: Number(document.getElementById("set-br-offset").value) || 0,
   });
+
   const btn = document.getElementById("save-btn");
-  const old = btn.innerHTML;
-    btn.innerHTML = '<i class="bi bi-check-lg me-2"></i>บันทึกแล้ว';
-  setTimeout(() => {
-    btn.innerHTML = old;
-  }, 1600);
+  const msg = document.getElementById("save-status-msg");
+  if (ok) {
+    const old = btn.innerHTML;
+    btn.innerHTML = '<i class="bi bi-check-lg me-2"></i>บันทึกขึ้น Cloud เรียบร้อย';
+    if (msg) {
+      msg.hidden = false;
+      msg.textContent = "✅ บันทึกเกณฑ์และค่าชดเชยลงฐานข้อมูล Cloud D1 แล้ว (มีผลทันที)";
+    }
+    setTimeout(() => {
+      btn.innerHTML = old;
+      if (msg) msg.hidden = true;
+    }, 2500);
+  }
 }
 
-function liveNumber(id, key) {
+function applyPreset(kind) {
+  if (kind === "adult") {
+    document.getElementById("set-hr-min").value = 50;
+    document.getElementById("set-hr-max").value = 110;
+    document.getElementById("set-temp-min").value = 35.0;
+    document.getElementById("set-temp-max").value = 37.8;
+    document.getElementById("set-br-min").value = 10;
+    document.getElementById("set-br-max").value = 24;
+    document.getElementById("set-verify-count").value = 5;
+    document.getElementById("set-verify-sec").value = 10;
+    document.getElementById("set-repeat-sec").value = 60;
+  } else if (kind === "elderly") {
+    document.getElementById("set-hr-min").value = 45;
+    document.getElementById("set-hr-max").value = 115;
+    document.getElementById("set-temp-min").value = 35.0;
+    document.getElementById("set-temp-max").value = 38.0;
+    document.getElementById("set-br-min").value = 8;
+    document.getElementById("set-br-max").value = 26;
+    document.getElementById("set-verify-count").value = 6;
+    document.getElementById("set-verify-sec").value = 12;
+    document.getElementById("set-repeat-sec").value = 90;
+  } else {
+    document.getElementById("set-hr-min").value = 45;
+    document.getElementById("set-hr-max").value = 120;
+    document.getElementById("set-temp-min").value = 28.0;
+    document.getElementById("set-temp-max").value = 38.5;
+    document.getElementById("set-br-min").value = 8;
+    document.getElementById("set-br-max").value = 28;
+    document.getElementById("set-verify-count").value = 5;
+    document.getElementById("set-verify-sec").value = 10;
+    document.getElementById("set-repeat-sec").value = 60;
+  }
+  const msg = document.getElementById("save-status-msg");
+  if (msg) {
+    msg.hidden = false;
+    msg.textContent = "ℹ️ โหลดค่าเกณฑ์สำเร็จรูปลงฟอร์มแล้ว กดปุ่ม 'บันทึกการตั้งค่าลง Cloud' เพื่อใช้งาน";
+  }
+}
+
+function clearOffsetsInline() {
+  document.getElementById("set-hr-offset").value = 0;
+  document.getElementById("set-temp-offset").value = "0.0";
+  document.getElementById("set-br-offset").value = 0;
+  if (selectedId) {
+    publishConfig(selectedId, { hr_offset: 0, temp_offset: 0, breath_offset: 0 });
+  }
+}
+
+async function resetCloudFsm() {
+  if (!selectedId) return;
+  try {
+    const res = await fetch("/admin/api/bed/fsm-reset", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bed_id: selectedId }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      const dev = devices.get(selectedId);
+      if (dev) {
+        dev.state = "NORMAL";
+        dev.cloudFsm = { state: "NORMAL", count: 0, reasons: "" };
+        showAlertBar("");
+        paintCard(selectedId);
+        paintDetail(selectedId);
+      }
+    }
+  } catch (e) {
+    console.warn("FSM reset failed:", e);
+  }
+}
+
+function rawLiveNumber(id, key) {
   const v = devices.get(id) && devices.get(id).vitals;
   if (!v) {
     return NaN;
   }
   if (key === "hr") {
-    return v.heart_rate ? Number(v.heart_rate) : NaN;
+    const r = v.raw_hr != null ? Number(v.raw_hr) : Number(v.heart_rate);
+    return r > 0 ? r : NaN;
   }
   if (key === "temp") {
-    return v.mlx_ok ? Number(v.t_roi) : NaN;
+    const r = v.raw_temp != null ? Number(v.raw_temp) : Number(v.t_roi);
+    return v.mlx_ok && r > 0 ? r : NaN;
   }
-  return v.breath_rate ? Number(v.breath_rate) : NaN;
+  const r = v.raw_br != null ? Number(v.raw_br) : Number(v.breath_rate);
+  return r > 0 ? r : NaN;
 }
 
-function nextOffset(current, ours, standard) {
-  if (standard === "" || !Number.isFinite(ours)) {
-    return current;
+function exactOffsetFromRaw(currentOffset, rawOurs, standard) {
+  if (standard === "" || !Number.isFinite(rawOurs)) {
+    return currentOffset;
   }
   const std = Number(standard);
   if (!Number.isFinite(std)) {
-    return current;
+    return currentOffset;
   }
-  return Math.round(((Number(current) || 0) + (std - ours)) * 10) / 10;
+  return Math.round((std - rawOurs) * 10) / 10;
 }
 
 function calibrateSensor() {
   if (!selectedId) {
     return;
   }
-  const hr = liveNumber(selectedId, "hr");
-  const temp = liveNumber(selectedId, "temp");
-  const br = liveNumber(selectedId, "br");
-  document.getElementById("cal-ours-hr").value = Number.isFinite(hr) ? hr.toFixed(0) : "";
-  document.getElementById("cal-ours-temp").value = Number.isFinite(temp) ? temp.toFixed(1) : "";
-  document.getElementById("cal-ours-br").value = Number.isFinite(br) ? br.toFixed(0) : "";
+  const hr = rawLiveNumber(selectedId, "hr");
+  const temp = rawLiveNumber(selectedId, "temp");
+  const br = rawLiveNumber(selectedId, "br");
+  document.getElementById("cal-ours-hr").value = Number.isFinite(hr) ? hr.toFixed(0) : "ไม่มีสัญญาณสด";
+  document.getElementById("cal-ours-temp").value = Number.isFinite(temp) ? temp.toFixed(1) : "ไม่มีสัญญาณสด";
+  document.getElementById("cal-ours-br").value = Number.isFinite(br) ? br.toFixed(0) : "ไม่มีสัญญาณสด";
   document.getElementById("cal-std-hr").value = "";
   document.getElementById("cal-std-temp").value = "";
   document.getElementById("cal-std-br").value = "";
@@ -1058,9 +1281,9 @@ function submitCalibrate(event) {
   }
   const cfg = currentConfig(selectedId);
   const extra = {
-    hr_offset: nextOffset(cfg.hr_offset, liveNumber(selectedId, "hr"), document.getElementById("cal-std-hr").value.trim()),
-    temp_offset: nextOffset(cfg.temp_offset, liveNumber(selectedId, "temp"), document.getElementById("cal-std-temp").value.trim()),
-    breath_offset: nextOffset(cfg.breath_offset, liveNumber(selectedId, "br"), document.getElementById("cal-std-br").value.trim()),
+    hr_offset: Math.round(exactOffsetFromRaw(cfg.hr_offset, rawLiveNumber(selectedId, "hr"), document.getElementById("cal-std-hr").value.trim())),
+    temp_offset: exactOffsetFromRaw(cfg.temp_offset, rawLiveNumber(selectedId, "temp"), document.getElementById("cal-std-temp").value.trim()),
+    breath_offset: Math.round(exactOffsetFromRaw(cfg.breath_offset, rawLiveNumber(selectedId, "br"), document.getElementById("cal-std-br").value.trim())),
   };
   publishConfig(selectedId, extra);
   if (calModal) {
@@ -1099,7 +1322,6 @@ if (typeof mqtt === "undefined") {
     client.subscribe("health/+/vitals");
     client.subscribe("health/+/status");
     client.subscribe("health/+/alert");
-    client.subscribe("health/+/config");
   });
   client.on("reconnect", () => setConnection("กำลังเชื่อมใหม่", ""));
   client.on("offline", () => setConnection("จอหลุดการเชื่อมต่อ", "err"));
@@ -1133,8 +1355,24 @@ if (typeof mqtt === "undefined") {
       patch.vitals = parseVitals(data != null ? data : raw, bed);
       patch.lastMs = Date.now();
       patch.mqttStatus = "online";
-    } else if (kind === "config" && data && typeof data === "object" && !Array.isArray(data)) {
-      patch.cfg = data;
+      if (Array.isArray(data)) {
+        window._adminBridgeMs = window._adminBridgeMs || {};
+        const nowMs = Date.now();
+        if (!window._adminBridgeMs[bed] || nowMs - window._adminBridgeMs[bed] >= 2500) {
+          window._adminBridgeMs[bed] = nowMs;
+          fetch("/api/bed/live", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              bed_id: bed,
+              status: "online",
+              source: "bridge",
+              vitals: data,
+              sender_id: "admin-bridge",
+            }),
+          }).catch(() => {});
+        }
+      }
     } else if (kind === "alert" && data && typeof data === "object") {
       if (data.state) {
         patch.state = data.state;
@@ -1152,13 +1390,6 @@ if (typeof mqtt === "undefined") {
     if (patch.vitals) {
       dev.vitals = patch.vitals;
       dev.lastMs = patch.lastMs;
-      recordVitalsSample(bed, dev.vitals, dev.state === "ALERTING");
-    }
-    if (patch.cfg) {
-      dev.cfg = { ...dev.cfg, ...patch.cfg };
-      if (selectedId === bed) {
-        fillForm(bed);
-      }
     }
     if (patch.state) {
       dev.state = patch.state;
@@ -1177,7 +1408,7 @@ if (typeof mqtt === "undefined") {
 
 async function loadBoards() {
   try {
-    const res = await fetch("/admin/api/boards");
+    const res = await fetch("/admin/api/boards?_t=" + Date.now(), { cache: "no-store" });
     const data = await res.json();
     for (const id of data.boards || []) {
       const bed = safeId(id);
@@ -1215,15 +1446,23 @@ async function syncAdminCloudLive() {
 
   for (const bed of devices.keys()) {
     try {
-      const res = await fetch("/api/bed/live?bed_id=" + encodeURIComponent(bed));
+      const res = await fetch("/api/bed/live?bed_id=" + encodeURIComponent(bed) + "&_t=" + Date.now(), { cache: "no-store" });
       if (!res.ok) continue;
       const data = await res.json();
       if (!data.ok) continue;
       const dev = devices.get(bed);
       if (!dev) continue;
 
+      if (data.fsm) {
+        dev.cloudFsm = data.fsm;
+        dev.state = data.fsm.state || "NORMAL";
+        if (selectedId === bed) {
+          paintDetail(bed);
+        }
+      }
+
       if (data.status === "online" && Array.isArray(data.vitals)) {
-        if (!dev.lastMs || Date.now() - dev.lastMs > 2500) {
+        if (!dev.lastMs || Date.now() - dev.lastMs > 2000) {
           dev.vitals = parseVitals(data.vitals, bed);
           dev.lastMs = Date.now();
           dev.mqttStatus = "online";
@@ -1233,7 +1472,7 @@ async function syncAdminCloudLive() {
           }
         }
       } else if (data.status === "offline") {
-        if (!dev.lastMs || Date.now() - dev.lastMs > 8000) {
+        if (!dev.lastMs || Date.now() - dev.lastMs > 18000) {
           dev.mqttStatus = "offline";
           paintCard(bed);
           if (selectedId === bed) {
@@ -1389,6 +1628,396 @@ function copyBedCredential() {
   }
 }
 
+let adminChartDays = 1;
+let adminChartMetric = "hr";
+let adminChartInstance = null;
+let adminAnalyticsCache = null;
+
+function setAdminChartDays(days) {
+  adminChartDays = Math.min(30, Math.max(1, parseInt(days, 10) || 1));
+  document.querySelectorAll("#admin-range-pills button").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.days) === adminChartDays);
+  });
+  if (selectedId) {
+    loadAdminAnalytics(selectedId);
+  }
+}
+
+function setAdminChartMetric(metric) {
+  adminChartMetric = ["hr", "br", "temp", "all"].includes(metric) ? metric : "hr";
+  document.querySelectorAll("#admin-metric-tabs button").forEach((btn) => {
+    const active = btn.dataset.metric === adminChartMetric;
+    btn.classList.toggle("active", active);
+    btn.classList.toggle("btn-primary", active);
+    btn.classList.toggle("btn-outline-secondary", !active);
+  });
+  if (adminAnalyticsCache) {
+    renderAdminChart();
+  }
+}
+
+function formatDurationThai(totalMinutes) {
+  const m = Math.max(0, Math.round(Number(totalMinutes) || 0));
+  if (m === 0) return "0 นาที";
+  const hrs = Math.floor(m / 60);
+  const mins = m % 60;
+  if (hrs === 0) return `${mins} นาที`;
+  return mins > 0 ? `${hrs} ชม. ${mins} น.` : `${hrs} ชม.`;
+}
+
+async function loadAdminAnalytics(id) {
+  if (!id) return;
+  const subEl = document.getElementById("admin-chart-sub");
+  if (subEl) subEl.textContent = `กำลังโหลดสถิติย้อนหลัง ${adminChartDays} วัน...`;
+  try {
+    const hours = adminChartDays * 24;
+    const res = await fetch(
+      `/api/vitals/history?bed_id=${encodeURIComponent(id)}&hours=${hours}&_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
+    const data = await res.json();
+    if (!data.ok || selectedId !== id) return;
+    adminAnalyticsCache = data;
+    renderAdminKpis(data);
+    renderAdminChart();
+  } catch (err) {
+    console.error("loadAdminAnalytics error:", err);
+    if (subEl) subEl.textContent = "โหลดข้อมูลย้อนหลังไม่สำเร็จ ลองกดรีเฟรชอีกครั้ง";
+  }
+}
+
+function renderAdminKpis(data) {
+  const s = data.summary || {};
+  const setTxt = (elId, txt) => {
+    const el = document.getElementById(elId);
+    if (el) el.textContent = txt;
+  };
+  const subEl = document.getElementById("admin-chart-sub");
+  const rawCount = s.raw_minutes != null ? s.raw_minutes : (data.raw_count || 0);
+  if (subEl) {
+    subEl.textContent =
+      rawCount > 0
+        ? `ข้อมูลย้อนหลัง ${adminChartDays} วัน (${data.hours} ชม.) · บันทึกเฉลี่ยทุก 1 นาที รวม ${rawCount.toLocaleString()} นาที`
+        : `ยังไม่มีข้อมูลย้อนหลังในช่วง ${adminChartDays} วันล่าสุด (ลองกดเลือกช่วงวันที่กว้างขึ้น)`;
+  }
+
+  setTxt("akpi-hr-avg", s.hr_avg != null ? `${Math.round(s.hr_avg)} BPM` : "—");
+  setTxt(
+    "akpi-hr-range",
+    s.hr_min != null && s.hr_max != null
+      ? `ต่ำสุด ${Math.round(s.hr_min)} / สูงสุด ${Math.round(s.hr_max)} BPM`
+      : "ต่ำสุด — / สูงสุด —"
+  );
+
+  setTxt("akpi-br-avg", s.br_avg != null ? `${Math.round(s.br_avg)} /น.` : "—");
+  setTxt(
+    "akpi-br-range",
+    s.br_min != null && s.br_max != null
+      ? `ต่ำสุด ${Math.round(s.br_min)} / สูงสุด ${Math.round(s.br_max)} /น.`
+      : "ต่ำสุด — / สูงสุด —"
+  );
+
+  setTxt("akpi-temp-avg", s.temp_avg != null ? `${Number(s.temp_avg).toFixed(1)} °C` : "—");
+  setTxt(
+    "akpi-temp-range",
+    s.temp_min != null && s.temp_max != null
+      ? `ต่ำสุด ${Number(s.temp_min).toFixed(1)} / สูงสุด ${Number(s.temp_max).toFixed(1)} °C`
+      : "ต่ำสุด — / สูงสุด —"
+  );
+
+  setTxt("akpi-presence", formatDurationThai(s.presence_minutes || 0));
+  setTxt(
+    "akpi-motion",
+    s.motion_avg != null ? `ระดับขยับตัวเฉลี่ย ${Number(s.motion_avg).toFixed(1)}` : "ขยับเฉลี่ย —"
+  );
+
+  const alertMins = Number(s.alert_minutes) || 0;
+  setTxt("akpi-alerts", `${alertMins} นาที`);
+  setTxt("akpi-points", `บันทึกทั้งหมด ${rawCount.toLocaleString()} นาที`);
+}
+
+function renderAdminChart() {
+  const canvas = document.getElementById("adminTrendChart");
+  if (!canvas || typeof Chart === "undefined" || !adminAnalyticsCache) return;
+
+  const history = adminAnalyticsCache.history || [];
+  const dev = selectedId ? devices.get(selectedId) : null;
+  const cfg = (dev && dev.cfg) || defaults;
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const gridColor = isDark ? "rgba(148, 163, 184, 0.14)" : "rgba(148, 163, 184, 0.25)";
+  const tickColor = isDark ? "#94a3b8" : "#475569";
+
+  const labels = [];
+  const hrVals = [];
+  const hrMinVals = [];
+  const hrMaxVals = [];
+  const brVals = [];
+  const tempVals = [];
+  const alertFlags = [];
+  const rowsUsed = [];
+
+  for (const r of history) {
+    if ((r.hr_avg || 0) <= 0 && (r.br_avg || 0) <= 0 && (r.temp_avg || 0) <= 0) continue;
+    const d = new Date(r.recorded_at);
+    const hhmm =
+      String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    if (adminChartDays > 1) {
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      labels.push(`${dd}/${mm} ${hhmm}`);
+    } else {
+      labels.push(hhmm);
+    }
+    hrVals.push(r.hr_avg > 0 ? Math.round(r.hr_avg * 10) / 10 : null);
+    hrMinVals.push(r.hr_min > 0 ? Math.round(r.hr_min * 10) / 10 : null);
+    hrMaxVals.push(r.hr_max > 0 ? Math.round(r.hr_max * 10) / 10 : null);
+    brVals.push(r.br_avg > 0 ? Math.round(r.br_avg * 10) / 10 : null);
+    tempVals.push(r.temp_avg > 0 ? Math.round(r.temp_avg * 10) / 10 : null);
+    alertFlags.push(r.is_alert ? 1 : 0);
+    rowsUsed.push(r);
+  }
+
+  const n = labels.length;
+  const ptRadius = (ctx) => {
+    const isAl = alertFlags[ctx.dataIndex] === 1;
+    if (isAl) return 4.5;
+    if (n <= 1) return 5;
+    return n > 70 ? 0 : 2.5;
+  };
+  const ptColor = (baseColor) => (ctx) =>
+    alertFlags[ctx.dataIndex] === 1 ? "#ef4444" : baseColor;
+
+  const makeLimitLine = (val, label, color) => ({
+    label,
+    data: n ? new Array(n).fill(Number(val)) : [],
+    borderColor: color,
+    borderDash: [5, 5],
+    borderWidth: 1.25,
+    pointRadius: 0,
+    pointHoverRadius: 0,
+    fill: false,
+    tension: 0,
+  });
+
+  let datasets = [];
+  let scales = {
+    x: {
+      grid: { display: false },
+      ticks: { maxTicksLimit: 8, color: tickColor, font: { size: 11 } },
+    },
+    y: {
+      grid: { color: gridColor },
+      ticks: { color: tickColor, font: { size: 11 } },
+    },
+  };
+
+  if (adminChartMetric === "hr") {
+    datasets = [
+      {
+        label: "ชีพจรเฉลี่ย (BPM)",
+        data: n ? hrVals : [0],
+        borderColor: "#0284c7",
+        backgroundColor: "rgba(2, 132, 199, 0.12)",
+        borderWidth: 2.2,
+        pointRadius: ptRadius,
+        pointHoverRadius: 6,
+        pointBackgroundColor: ptColor("#0284c7"),
+        tension: 0.28,
+        fill: true,
+        spanGaps: true,
+      },
+      makeLimitLine(cfg.hr_max || 120, `เกณฑ์สูง (${cfg.hr_max || 120})`, "rgba(239, 68, 68, 0.55)"),
+      makeLimitLine(cfg.hr_min || 45, `เกณฑ์ต่ำ (${cfg.hr_min || 45})`, "rgba(245, 158, 11, 0.55)"),
+    ];
+    scales.y.suggestedMin = 40;
+    scales.y.suggestedMax = 125;
+  } else if (adminChartMetric === "br") {
+    datasets = [
+      {
+        label: "การหายใจเฉลี่ย (ครั้ง/น.)",
+        data: n ? brVals : [0],
+        borderColor: "#06b6d4",
+        backgroundColor: "rgba(6, 182, 212, 0.14)",
+        borderWidth: 2.2,
+        pointRadius: ptRadius,
+        pointHoverRadius: 6,
+        pointBackgroundColor: ptColor("#06b6d4"),
+        tension: 0.28,
+        fill: true,
+        spanGaps: true,
+      },
+      makeLimitLine(cfg.breath_max || 28, `เกณฑ์สูง (${cfg.breath_max || 28})`, "rgba(239, 68, 68, 0.55)"),
+      makeLimitLine(cfg.breath_min || 8, `เกณฑ์ต่ำ (${cfg.breath_min || 8})`, "rgba(245, 158, 11, 0.55)"),
+    ];
+    scales.y.suggestedMin = 4;
+    scales.y.suggestedMax = 32;
+  } else if (adminChartMetric === "temp") {
+    datasets = [
+      {
+        label: "ความร้อนเฉลี่ย (°C)",
+        data: n ? tempVals : [0],
+        borderColor: "#f59e0b",
+        backgroundColor: "rgba(245, 158, 11, 0.14)",
+        borderWidth: 2.2,
+        pointRadius: ptRadius,
+        pointHoverRadius: 6,
+        pointBackgroundColor: ptColor("#f59e0b"),
+        tension: 0.28,
+        fill: true,
+        spanGaps: true,
+      },
+      makeLimitLine(cfg.temp_max || 38.5, `เกณฑ์สูง (${cfg.temp_max || 38.5}°C)`, "rgba(239, 68, 68, 0.55)"),
+      makeLimitLine(cfg.temp_min || 28, `เกณฑ์ต่ำ (${cfg.temp_min || 28}°C)`, "rgba(56, 189, 248, 0.55)"),
+    ];
+    scales.y.suggestedMin = 26;
+    scales.y.suggestedMax = 40;
+  } else {
+    // Combined multi-axis view (HR + BR + Temp)
+    datasets = [
+      {
+        label: "หัวใจ (BPM)",
+        data: n ? hrVals : [0],
+        yAxisID: "y",
+        borderColor: "#0284c7",
+        borderWidth: 2,
+        pointRadius: n > 70 ? 0 : 2,
+        tension: 0.28,
+        spanGaps: true,
+      },
+      {
+        label: "หายใจ (/น.)",
+        data: n ? brVals : [0],
+        yAxisID: "y1",
+        borderColor: "#06b6d4",
+        borderWidth: 2,
+        pointRadius: n > 70 ? 0 : 2,
+        tension: 0.28,
+        spanGaps: true,
+      },
+      {
+        label: "ความร้อน (°C)",
+        data: n ? tempVals : [0],
+        yAxisID: "y1",
+        borderColor: "#f59e0b",
+        borderWidth: 2,
+        pointRadius: n > 70 ? 0 : 2,
+        tension: 0.28,
+        spanGaps: true,
+      },
+    ];
+    scales.y = {
+      type: "linear",
+      position: "left",
+      grid: { color: gridColor },
+      ticks: { color: "#0284c7", font: { size: 11 } },
+      title: { display: true, text: "BPM", color: "#0284c7", font: { size: 11 } },
+    };
+    scales.y1 = {
+      type: "linear",
+      position: "right",
+      grid: { drawOnChartArea: false },
+      ticks: { color: "#f59e0b", font: { size: 11 } },
+      title: { display: true, text: "°C / หายใจ", color: "#f59e0b", font: { size: 11 } },
+    };
+  }
+
+  if (adminChartInstance) {
+    adminChartInstance.destroy();
+  }
+
+  adminChartInstance = new Chart(canvas.getContext("2d"), {
+    type: "line",
+    data: {
+      labels: n ? labels : ["ไม่มีข้อมูล"],
+      datasets,
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: {
+          display: true,
+          position: "top",
+          labels: { color: tickColor, boxWidth: 14, font: { size: 11 } },
+        },
+        tooltip: {
+          callbacks: {
+            afterBody: (items) => {
+              if (!items || !items.length) return "";
+              const r = rowsUsed[items[0].dataIndex];
+              if (!r) return "";
+              const lines = [];
+              if (adminChartMetric === "hr" && r.hr_min > 0 && r.hr_max > 0) {
+                lines.push(`ช่วง HR: ${Math.round(r.hr_min)} – ${Math.round(r.hr_max)} BPM`);
+              }
+              if (r.motion_avg != null) {
+                lines.push(`ขยับตัวเฉลี่ย: ${Number(r.motion_avg).toFixed(1)}`);
+              }
+              if (r.is_alert) {
+                lines.push("🚨 สถานะ: หลุดเกณฑ์แจ้งเตือน");
+              }
+              return lines;
+            },
+          },
+        },
+      },
+      scales,
+    },
+  });
+}
+
+function exportAdminCsv() {
+  if (!adminAnalyticsCache || !Array.isArray(adminAnalyticsCache.history) || !adminAnalyticsCache.history.length) {
+    window.alert("ยังไม่มีข้อมูลย้อนหลังสำหรับส่งออก CSV");
+    return;
+  }
+  const bed = selectedId || "bed";
+  const header = [
+    "recorded_at_thai",
+    "recorded_at_iso",
+    "hr_avg",
+    "hr_min",
+    "hr_max",
+    "br_avg",
+    "br_min",
+    "br_max",
+    "temp_avg",
+    "temp_min",
+    "temp_max",
+    "motion_avg",
+    "is_alert",
+  ];
+  const rows = [header.join(",")];
+  for (const r of adminAnalyticsCache.history) {
+    const th = new Date(r.recorded_at).toLocaleString("th-TH", { timeZone: "Asia/Bangkok" }).replace(/,/g, "");
+    rows.push([
+      `"${th}"`,
+      r.recorded_at || "",
+      r.hr_avg ?? "",
+      r.hr_min ?? "",
+      r.hr_max ?? "",
+      r.br_avg ?? "",
+      r.br_min ?? "",
+      r.br_max ?? "",
+      r.temp_avg ?? "",
+      r.temp_min ?? "",
+      r.temp_max ?? "",
+      r.motion_avg ?? "",
+      r.is_alert ? 1 : 0,
+    ].join(","));
+  }
+  const blob = new Blob(["\uFEFF" + rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${bed}_${adminChartDays}d_vitals.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   addModal = new bootstrap.Modal(document.getElementById("addDeviceModal"));
   calModal = new bootstrap.Modal(document.getElementById("calibrateModal"));
@@ -1405,5 +2034,9 @@ document.addEventListener("DOMContentLoaded", () => {
       fetchBedLogs(selectedId);
     }
   }, 15000);
-  setInterval(flushVitalsAggregates, 60000);
+  setInterval(() => {
+    if (selectedId) {
+      loadAdminAnalytics(selectedId);
+    }
+  }, 60000);
 });

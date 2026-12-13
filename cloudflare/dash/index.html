@@ -296,8 +296,8 @@
             <div class="row g-4">
                 <div class="col-lg-5">
                     <div class="panel">
-                        <div class="panel-header">
-                            <h2><i class="bi bi-activity me-2"></i>ค่าตอนนี้</h2>
+                        <div class="panel-header d-flex justify-content-between align-items-center">
+                            <h2><i class="bi bi-activity me-2"></i>ค่าสุทธิปัจจุบัน (หลังประมวลผลบน Cloud)</h2>
                         </div>
                         <div class="panel-body">
                             <div class="live-metric">
@@ -343,11 +343,33 @@
                                     <span class="live-metric-unit">ครั้ง/นาที</span>
                                 </div>
                             </div>
-                            <p class="form-text mt-3 mb-0" id="cal-hint">No calibration offset</p>
+                            <p class="form-text mt-3 mb-0 fw-medium text-primary" id="cal-hint">ไม่ได้ตั้งค่าชดเชย</p>
+
+                            <div class="raw-inspector-box mt-3">
+                                <div class="d-flex justify-content-between align-items-center mb-2">
+                                    <span class="raw-inspector-title"><i class="bi bi-cpu me-1"></i>Raw Data จากบอร์ดเซ็นเซอร์</span>
+                                    <span class="badge bg-secondary-subtle text-secondary-emphasis" id="raw-valid-badge">รอสัญญาณ</span>
+                                </div>
+                                <div class="raw-inspector-grid">
+                                    <div><span class="text-muted">ระยะเรดาร์:</span> <strong id="raw-dist">—</strong></div>
+                                    <div><span class="text-muted">Raw HR:</span> <strong id="raw-hr">—</strong></div>
+                                    <div><span class="text-muted">Raw BR:</span> <strong id="raw-br">—</strong></div>
+                                    <div><span class="text-muted">Raw Temp:</span> <strong id="raw-temp">—</strong></div>
+                                </div>
+                                <div class="d-flex justify-content-between align-items-center mt-2 pt-2 border-top">
+                                    <div class="small">
+                                        <span class="text-muted">Cloud FSM:</span>
+                                        <span class="badge bg-success-subtle text-success-emphasis ms-1" id="cloud-fsm-badge">NORMAL</span>
+                                    </div>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:12px;" onclick="resetCloudFsm()">
+                                        <i class="bi bi-arrow-counterclockwise me-1"></i>รีเซ็ตสถานะเตือน
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                         <div class="panel-footer">
                             <button class="btn btn-outline-primary w-100" onclick="calibrateSensor()">
-                                <i class="bi bi-gear-wide-connected me-2"></i>ปรับเทียบค่า
+                                <i class="bi bi-calculator me-2"></i>คำนวณค่าชดเชยเทียบเครื่องวัดจริง...
                             </button>
                         </div>
                     </div>
@@ -377,107 +399,232 @@
 
                 <div class="col-lg-7">
                     <div class="panel">
-                        <div class="panel-header">
-                            <h2><i class="bi bi-sliders me-2"></i>เกณฑ์แจ้งไลน์</h2>
+                        <div class="panel-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                            <h2><i class="bi bi-cloud-check me-2"></i>ตั้งค่า Cloud Brain (เกณฑ์แจ้งไลน์ &amp; ชดเชยค่า)</h2>
+                            <span class="badge bg-info-subtle text-info-emphasis fw-normal">บันทึกบน Cloudflare D1 จุดเดียว</span>
                         </div>
                         <div class="panel-body">
                             <form onsubmit="saveSettings(event)">
+                                <div class="config-enable-bar mb-4">
+                                    <div>
+                                        <div class="fw-semibold"><i class="bi bi-bell-fill text-primary me-1"></i>เปิดแจ้งเตือน LINE อัตโนมัติสำหรับเตียงนี้</div>
+                                        <div class="form-text mt-0">เมื่อปิด ระบบจะยังเก็บกราฟและแสดงค่าสดปกติ แต่จะไม่ยิงแจ้งเตือนเข้า LINE</div>
+                                    </div>
+                                    <div class="form-check form-switch m-0">
+                                        <input class="form-check-input" type="checkbox" role="switch" id="set-enabled" checked style="width:2.75em;height:1.45em;cursor:pointer;">
+                                    </div>
+                                </div>
+
+                                <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+                                    <span class="small text-muted fw-semibold"><i class="bi bi-magic me-1"></i>เลือกเกณฑ์สำเร็จรูป:</span>
+                                    <div class="d-flex flex-wrap gap-1">
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyPreset('adult')">👤 ผู้ใหญ่ทั่วไป</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyPreset('elderly')">🧓 ผู้สูงอายุ / ติดเตียง</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyPreset('default')">🔄 ค่าเริ่มต้น</button>
+                                    </div>
+                                </div>
+
                                 <h6 class="config-section-title">
-                                    <i class="bi bi-heart-pulse me-1 text-danger"></i>หัวใจ (ครั้ง/นาที)
+                                    <i class="bi bi-heart-pulse me-1 text-danger"></i>1. เกณฑ์หัวใจ (BPM)
+                                </h6>
+                                <div class="row g-3 mb-3">
+                                    <div class="col-6">
+                                        <label class="form-label">ต่ำสุด (เตือนหัวใจเต้นช้า)</label>
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-hr-min" value="45" min="20" max="150">
+                                            <span class="input-group-text">BPM</span>
+                                        </div>
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">สูงสุด (เตือนหัวใจเต้นเร็ว)</label>
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-hr-max" value="120" min="50" max="220">
+                                            <span class="input-group-text">BPM</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-thermometer-half me-1 text-warning"></i>2. เกณฑ์ค่าความร้อน (°C)
+                                </h6>
+                                <div class="row g-3 mb-3">
+                                    <div class="col-6">
+                                        <label class="form-label">ต่ำสุด</label>
+                                        <div class="input-group">
+                                            <input type="number" step="0.1" class="form-control" id="set-temp-min" value="28.0">
+                                            <span class="input-group-text">°C</span>
+                                        </div>
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label">สูงสุด (เตือนตัวร้อน / ไข้)</label>
+                                        <div class="input-group">
+                                            <input type="number" step="0.1" class="form-control" id="set-temp-max" value="38.5">
+                                            <span class="input-group-text">°C</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <h6 class="config-section-title">
+                                    <i class="bi bi-lungs me-1 text-info"></i>3. เกณฑ์การหายใจ (ครั้ง/นาที)
                                 </h6>
                                 <div class="row g-3 mb-4">
                                     <div class="col-6">
                                         <label class="form-label">ต่ำสุด</label>
-                                        <input type="number" class="form-control" id="set-hr-min" value="45">
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-br-min" value="8" min="1" max="30">
+                                            <span class="input-group-text">/นาที</span>
+                                        </div>
                                     </div>
                                     <div class="col-6">
                                         <label class="form-label">สูงสุด</label>
-                                        <input type="number" class="form-control" id="set-hr-max" value="120">
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-br-max" value="28" min="5" max="60">
+                                            <span class="input-group-text">/นาที</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="offset-config-box mb-4">
+                                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                                        <h6 class="config-section-title mb-0">
+                                            <i class="bi bi-sliders2-vertical me-1 text-success"></i>4. ชดเชยค่าเซ็นเซอร์บน Cloud (Calibration Offset)
+                                        </h6>
+                                        <button type="button" class="btn btn-sm btn-link text-decoration-none p-0" onclick="clearOffsetsInline()">ล้างเป็น 0 ทั้งหมด</button>
+                                    </div>
+                                    <div class="form-text mb-3">
+                                        ระบบจะนำ <strong>ค่าดิบจากบอร์ด + ค่าชดเชย</strong> ก่อนแสดงผล บันทึกกราฟ และเช็กเกณฑ์แจ้งเตือน (เช่น กล้องอมความร้อนบอร์ดเกินจริง 2°C ให้ใส่ <code>-2.0</code>)
+                                    </div>
+                                    <div class="row g-3">
+                                        <div class="col-sm-4">
+                                            <label class="form-label">ชดเชยหัวใจ</label>
+                                            <div class="input-group">
+                                                <input type="number" step="1" class="form-control" id="set-hr-offset" value="0">
+                                                <span class="input-group-text">BPM</span>
+                                            </div>
+                                        </div>
+                                        <div class="col-sm-4">
+                                            <label class="form-label">ชดเชยความร้อน</label>
+                                            <div class="input-group">
+                                                <input type="number" step="0.1" class="form-control" id="set-temp-offset" value="0.0">
+                                                <span class="input-group-text">°C</span>
+                                            </div>
+                                        </div>
+                                        <div class="col-sm-4">
+                                            <label class="form-label">ชดเชยการหายใจ</label>
+                                            <div class="input-group">
+                                                <input type="number" step="1" class="form-control" id="set-br-offset" value="0">
+                                                <span class="input-group-text">/นาที</span>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
 
                                 <h6 class="config-section-title">
-                                    <i class="bi bi-thermometer-half me-1 text-warning"></i>ค่าความร้อน (°C)
-                                </h6>
-                                <div class="row g-3 mb-4">
-                                    <div class="col-6">
-                                        <label class="form-label">ต่ำสุด</label>
-                                        <input type="number" step="0.1" class="form-control" id="set-temp-min" value="28.0">
-                                    </div>
-                                    <div class="col-6">
-                                        <label class="form-label">สูงสุด</label>
-                                        <input type="number" step="0.1" class="form-control" id="set-temp-max" value="38.5">
-                                    </div>
-                                </div>
-
-                                <h6 class="config-section-title">
-                                    <i class="bi bi-lungs me-1 text-info"></i>การหายใจ (ครั้ง/นาที)
-                                </h6>
-                                <div class="row g-3 mb-4">
-                                    <div class="col-6">
-                                        <label class="form-label">ต่ำสุด</label>
-                                        <input type="number" class="form-control" id="set-br-min" value="8">
-                                    </div>
-                                    <div class="col-6">
-                                        <label class="form-label">สูงสุด</label>
-                                        <input type="number" class="form-control" id="set-br-max" value="28">
-                                    </div>
-                                </div>
-
-                                <h6 class="config-section-title">
-                                    <i class="bi bi-bell me-1 text-primary"></i>ก่อนส่งไลน์
+                                    <i class="bi bi-shield-check me-1 text-primary"></i>5. เงื่อนไขยืนยันก่อนยิง LINE (กันแจ้งเตือนหลอก)
                                 </h6>
                                 <div class="row g-3 mb-4">
                                     <div class="col-sm-4">
-                                        <label class="form-label">ต้องผิดกี่ครั้ง</label>
-                                        <input type="number" class="form-control" id="set-verify-count" value="5">
-                                        <div class="form-text">ครั้งติดกัน</div>
+                                        <label class="form-label">ต้องผิดติดต่อกัน</label>
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-verify-count" value="5" min="1" max="60">
+                                            <span class="input-group-text">ครั้ง</span>
+                                        </div>
+                                        <div class="form-text">จำนวนรอบที่หลุดเกณฑ์ติดกัน</div>
                                     </div>
                                     <div class="col-sm-4">
-                                        <label class="form-label">ต้องผิดนานแค่ไหน</label>
-                                        <input type="number" class="form-control" id="set-verify-sec" value="10">
-                                        <div class="form-text">วินาที</div>
+                                        <label class="form-label">หรือผิดต่อเนื่องนาน</label>
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-verify-sec" value="10" min="1" max="300">
+                                            <span class="input-group-text">วินาที</span>
+                                        </div>
+                                        <div class="form-text">ถึงเกณฑ์ใดก่อนยิงเตือนทันที</div>
                                     </div>
                                     <div class="col-sm-4">
-                                        <label class="form-label">ย้ำไลน์ทุก</label>
-                                        <input type="number" class="form-control" id="set-repeat-sec" value="60">
-                                        <div class="form-text">วินาที</div>
+                                        <label class="form-label">ย้ำ LINE ซ้ำทุก</label>
+                                        <div class="input-group">
+                                            <input type="number" class="form-control" id="set-repeat-sec" value="60" min="0" max="3600">
+                                            <span class="input-group-text">วินาที</span>
+                                        </div>
+                                        <div class="form-text">ใส่ <code>0</code> = เตือนครั้งเดียวไม่ย้ำ</div>
                                     </div>
                                 </div>
 
-                                <details class="advanced-box mb-4">
-                                    <summary class="config-section-title mb-0">
-                                        <i class="bi bi-person-bounding-box me-1"></i>ขั้นสูง — จับว่ามีคนบนเตียง
-                                    </summary>
-                                    <div class="row g-3 mt-2">
-                                        <div class="col-6 col-sm-3">
-                                            <label class="form-label">ระยะใกล้สุด</label>
-                                            <input type="number" step="0.1" class="form-control" id="set-radar-min" value="1">
-                                            <div class="form-text">เซนติเมตร</div>
-                                        </div>
-                                        <div class="col-6 col-sm-3">
-                                            <label class="form-label">ความไวความร้อน</label>
-                                            <input type="number" step="0.1" class="form-control" id="set-heat-span" value="2">
-                                            <div class="form-text">ต่างจากค่าเฉลี่ย °C</div>
-                                        </div>
-                                        <div class="col-6 col-sm-3">
-                                            <label class="form-label">นับว่าเป็นจุดร้อน</label>
-                                            <input type="number" step="0.1" class="form-control" id="set-hot-cut" value="30">
-                                            <div class="form-text">°C</div>
-                                        </div>
-                                        <div class="col-6 col-sm-3">
-                                            <label class="form-label">จุดร้อนขั้นต่ำ</label>
-                                            <input type="number" class="form-control" id="set-hot-min" value="20">
-                                            <div class="form-text">จำนวนจุด</div>
-                                        </div>
-                                    </div>
-                                </details>
-
+                                <div id="save-status-msg" class="small text-success fw-medium mb-2" hidden></div>
                                 <button type="submit" class="btn btn-primary w-100 btn-save" id="save-btn">
-                                    <i class="bi bi-check-lg me-2"></i>บันทึกเกณฑ์
+                                    <i class="bi bi-check-lg me-2"></i>บันทึกการตั้งค่าลง Cloud
                                 </button>
                             </form>
                         </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel mt-4" id="admin-analytics-panel">
+                <div class="panel-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div>
+                        <h2 class="mb-0"><i class="bi bi-graph-up-arrow me-2"></i>สถิติย้อนหลังและกราฟเชิงลึก (Admin Analytics)</h2>
+                        <div class="small text-muted mt-1" id="admin-chart-sub">กำลังโหลดข้อมูลย้อนหลัง...</div>
+                    </div>
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        <div class="btn-group btn-group-sm" role="group" id="admin-range-pills" aria-label="ช่วงเวลาย้อนหลัง">
+                            <button type="button" class="btn btn-outline-primary active" data-days="1" onclick="setAdminChartDays(1)">1 วัน</button>
+                            <button type="button" class="btn btn-outline-primary" data-days="3" onclick="setAdminChartDays(3)">3 วัน</button>
+                            <button type="button" class="btn btn-outline-primary" data-days="7" onclick="setAdminChartDays(7)">7 วัน</button>
+                            <button type="button" class="btn btn-outline-primary" data-days="14" onclick="setAdminChartDays(14)">14 วัน</button>
+                            <button type="button" class="btn btn-outline-primary" data-days="30" onclick="setAdminChartDays(30)">30 วัน</button>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadAdminAnalytics(selectedId)" title="รีเฟรชกราฟ">
+                            <i class="bi bi-arrow-clockwise"></i>
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-success" onclick="exportAdminCsv()" title="ส่งออกไฟล์ CSV สำหรับ Excel / ตารางวิจัย">
+                            <i class="bi bi-download me-1"></i>CSV
+                        </button>
+                    </div>
+                </div>
+                <div class="panel-body">
+                    <div class="admin-kpi-grid mb-3">
+                        <div class="admin-kpi-card">
+                            <div class="admin-kpi-label"><i class="bi bi-heart-pulse text-danger me-1"></i>ชีพจรเฉลี่ย (HR)</div>
+                            <div class="admin-kpi-value" id="akpi-hr-avg">—</div>
+                            <div class="admin-kpi-sub" id="akpi-hr-range">ต่ำสุด — / สูงสุด —</div>
+                        </div>
+                        <div class="admin-kpi-card">
+                            <div class="admin-kpi-label"><i class="bi bi-lungs text-info me-1"></i>หายใจเฉลี่ย (BR)</div>
+                            <div class="admin-kpi-value" id="akpi-br-avg">—</div>
+                            <div class="admin-kpi-sub" id="akpi-br-range">ต่ำสุด — / สูงสุด —</div>
+                        </div>
+                        <div class="admin-kpi-card">
+                            <div class="admin-kpi-label"><i class="bi bi-thermometer-half text-warning me-1"></i>ความร้อนเฉลี่ย</div>
+                            <div class="admin-kpi-value" id="akpi-temp-avg">—</div>
+                            <div class="admin-kpi-sub" id="akpi-temp-range">ต่ำสุด — / สูงสุด —</div>
+                        </div>
+                        <div class="admin-kpi-card">
+                            <div class="admin-kpi-label"><i class="bi bi-moon-stars text-primary me-1"></i>เวลาบนเตียง</div>
+                            <div class="admin-kpi-value" id="akpi-presence">—</div>
+                            <div class="admin-kpi-sub" id="akpi-motion">ขยับเฉลี่ย —</div>
+                        </div>
+                        <div class="admin-kpi-card">
+                            <div class="admin-kpi-label"><i class="bi bi-exclamation-triangle text-danger me-1"></i>นาทีที่หลุดเกณฑ์</div>
+                            <div class="admin-kpi-value" id="akpi-alerts">—</div>
+                            <div class="admin-kpi-sub" id="akpi-points">บันทึกทั้งหมด — นาที</div>
+                        </div>
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                        <div class="btn-group btn-group-sm" role="group" id="admin-metric-tabs">
+                            <button type="button" class="btn btn-primary active" data-metric="hr" onclick="setAdminChartMetric('hr')"><i class="bi bi-heart-pulse me-1"></i>ชีพจร (HR)</button>
+                            <button type="button" class="btn btn-outline-secondary" data-metric="br" onclick="setAdminChartMetric('br')"><i class="bi bi-lungs me-1"></i>การหายใจ (BR)</button>
+                            <button type="button" class="btn btn-outline-secondary" data-metric="temp" onclick="setAdminChartMetric('temp')"><i class="bi bi-thermometer-half me-1"></i>ความร้อน (°C)</button>
+                            <button type="button" class="btn btn-outline-secondary" data-metric="all" onclick="setAdminChartMetric('all')"><i class="bi bi-layers me-1"></i>เทียบทุกสัญญาณ</button>
+                        </div>
+                        <div class="small text-muted">
+                            <span class="me-2"><span class="legend-dot" style="background:#ef4444;"></span>จุดหลุดเกณฑ์ (Alert)</span>
+                            <span><span class="legend-dash"></span>เส้นเกณฑ์ Min/Max</span>
+                        </div>
+                    </div>
+
+                    <div class="admin-chart-wrap">
+                        <canvas id="adminTrendChart"></canvas>
                     </div>
                 </div>
             </div>
@@ -571,14 +718,13 @@
                 <form onsubmit="submitCalibrate(event)">
                     <div class="modal-body">
                         <p class="form-text mb-3">
-                            หันเครื่องเข้าหาคน แล้วอ่านค่าจากเครื่องมาตรฐานที่เชื่อถือได้ ใส่ตัวเลขนั้นลงช่องขวา
-                            ค่าชดเชย = ค่ามาตรฐาน − ค่าของเรา เช่น ของเรา 100 ของจริง 95 จะได้ −5
-                            ช่องว่าง = ไม่เปลี่ยน
+                            กรอกตัวเลขที่วัดได้จากเครื่องมาตรฐาน (เช่น เครื่องวัดความดัน/ปรอทวัดไข้) ระบบจะคำนวณ
+                            <strong>ค่าชดเชย = ค่ามาตรฐาน − ค่าดิบจากเซ็นเซอร์</strong> ให้โดยอัตโนมัติ (ช่องว่าง = คงค่าเดิม)
                         </p>
                         <div class="row g-3 mb-2">
                             <div class="col-4"><span class="form-label">สัญญาณ</span></div>
-                            <div class="col-4"><span class="form-label">ของเราตอนนี้</span></div>
-                            <div class="col-4"><span class="form-label">ค่ามาตรฐาน</span></div>
+                            <div class="col-4"><span class="form-label">ค่าดิบเซ็นเซอร์ (Raw)</span></div>
+                            <div class="col-4"><span class="form-label">ค่าเครื่องมาตรฐานจริง</span></div>
                         </div>
                         <div class="row g-3 align-items-center mb-2">
                             <div class="col-4 form-label mb-0">หัวใจ</div>
@@ -608,6 +754,7 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
     <script src="/dash/mqtt.min.js"></script>
     <script src="/dash/app.js"></script>
 </body>

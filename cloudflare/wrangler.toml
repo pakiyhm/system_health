@@ -11,3 +11,6 @@ database_id = "992a1ec0-fab9-4e32-bb45-2465aff5bb14"
 directory = "./dash"
 binding = "ASSETS"
 run_worker_first = true
+
+[ai]
+binding = "AI"
