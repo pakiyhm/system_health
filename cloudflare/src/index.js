@@ -1524,7 +1524,7 @@ function familyHomeHtml() {
 function helpHtml() {
   return shell(
     "วิธีใช้",
-    `<h1>วิธีใช้ Quiet Health</h1>
+    `<h1>วิธีใช้ Passive Health</h1>
      <p style="background:#fef2f2;padding:12px;border-radius:12px;font-size:14px">ช่วยเฝ้าเตียงแล้วส่งไลน์เมื่อค่าผิดปกติ <strong>ไม่ใช่เครื่องมือแพทย์</strong></p>
      <h2 style="font-size:18px">คนที่บ้าน (ผู้ดูแล)</h2>
      <ol>
@@ -1547,7 +1547,7 @@ function adminLoginHtml(error) {
   return `<!doctype html>
 <html lang="th" data-theme="light"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Quiet Health Admin</title>
+<title>Passive Health Admin</title>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   body{font-family:"Noto Sans Thai",Inter,system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;min-height:100vh;display:grid;place-items:center}
@@ -1560,7 +1560,7 @@ function adminLoginHtml(error) {
   input,button{font:inherit;width:100%;box-sizing:border-box;padding:12px 14px;border-radius:12px;border:1px solid #e2e8f0}
   button{background:#0284c7;color:#fff;border:0;margin-top:10px;cursor:pointer;font-weight:600}
 </style></head><body><main>
-  <div class="brand"><div class="icon">Q</div><div><h1>Quiet Health</h1><div style="color:#64748b;font-size:13px">จอดูแลเตียง</div></div></div>
+  <div class="brand"><div class="icon">P</div><div><h1>Passive Health</h1><div style="color:#64748b;font-size:13px">จอดูแลเตียง</div></div></div>
   <p>ใส่รหัสผ่านที่ได้รับมา แล้วเข้าดูเครื่อง</p>
   ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
   <form method="post" action="/admin/login">
@@ -1602,7 +1602,7 @@ function pendingApprovalHtml(user, bedId) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>รอการอนุมัติเตียง ${escapeHtml(bedId)} — Quiet Health</title>
+  <title>รอการอนุมัติเตียง ${escapeHtml(bedId)} — Passive Health</title>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
@@ -1721,7 +1721,7 @@ function pendingApprovalHtml(user, bedId) {
   </div>
 
   <div class="footer">
-    Quiet Health — ระบบเฝ้าระวังเบื้องต้น ไม่ใช่เครื่องมือแพทย์ (ฉุกเฉินโทร 1669)
+    Passive Health — ระบบเฝ้าระวังเบื้องต้น ไม่ใช่เครื่องมือแพทย์ (ฉุกเฉินโทร 1669)
   </div>
 </body>
 </html>`;
@@ -1738,7 +1738,7 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>${escapeHtml(nickname || bedId)} — Quiet Health</title>
+  <title>${escapeHtml(nickname || bedId)} — Passive Health</title>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="/dash/mqtt.min.js"></script>
@@ -2096,7 +2096,7 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
     </div>
 
     <div class="footer-note">
-      Quiet Health เป็นระบบเฝ้าระวังเบื้องต้น <strong>ไม่ใช่เครื่องมือแพทย์</strong><br>
+      Passive Health เป็นระบบเฝ้าระวังเบื้องต้น <strong>ไม่ใช่เครื่องมือแพทย์</strong><br>
       หากพบผู้ป่วยมีอาการวิกฤต กรุณาติดต่อแพทย์หรือโทรสายด่วนฉุกเฉิน <strong>1669</strong> ทันที
     </div>
   </div>
@@ -2514,7 +2514,7 @@ function familyBedViewHtml(user, bedId, nickname, env, subs = [], cfg = {}) {
 }
 
 function msgHtml(msg) {
-  return shell("Quiet Health", `<p style="font-size:15px;color:#334155">${msg}</p><p><a href="/">กลับหน้าหลัก</a></p>`);
+  return shell("Passive Health", `<p style="font-size:15px;color:#334155">${msg}</p><p><a href="/">กลับหน้าหลัก</a></p>`);
 }
 
 function computeTimeWindow(rangeKey) {
@@ -2843,7 +2843,7 @@ async function generateAiHealthSummary(env, bedId, bedLabel, rangeKey) {
         {
           role: "system",
           content:
-            "คุณคือผู้ช่วยดูแลผู้สูงอายุของระบบ Quiet Health สรุปข้อมูลสัญญาณชีพและคุณภาพการนอนให้ญาติอ่านเป็นภาษาไทยที่สุภาพ อบอุ่น กระชับ (2-3 ประโยค ไม่เกิน 260 ตัวอักษร) ห้ามแต่งตัวเลขเพิ่มนอกเหนือจากที่ให้มา ปิดท้ายด้วยคำแนะนำดูแลเบื้องต้น 1 ข้อ และไม่วินิจฉัยโรค",
+            "คุณคือผู้ช่วยดูแลผู้สูงอายุของระบบ Passive Health สรุปข้อมูลสัญญาณชีพและคุณภาพการนอนให้ญาติอ่านเป็นภาษาไทยที่สุภาพ อบอุ่น กระชับ (2-3 ประโยค ไม่เกิน 260 ตัวอักษร) ห้ามแต่งตัวเลขเพิ่มนอกเหนือจากที่ให้มา ปิดท้ายด้วยคำแนะนำดูแลเบื้องต้น 1 ข้อ และไม่วินิจฉัยโรค",
         },
         { role: "user", content: prompt },
       ],
@@ -3182,7 +3182,7 @@ async function handleSetupLineRichMenu(request, env) {
     body: JSON.stringify({
       size: { width: 2500, height: 843 },
       selected: true,
-      name: "Quiet Health Menu v3",
+      name: "Passive Health Menu v3",
       chatBarText: "เมนู & AI",
       areas: [
         {
@@ -3433,7 +3433,7 @@ async function processLineWebhookEvents(body, env) {
       await lineReply(env, replyToken, [
         {
           type: "text",
-          text: `👋 สวัสดีครับ ยินดีต้อนรับสู่ Quiet Health\n\nพิมพ์รหัสเตียง เช่น "${available}" เพื่อรับการแจ้งเตือนฉุกเฉินและเรียกดู AI สรุปคุณภาพการนอนได้ทันทีครับ`,
+          text: `👋 สวัสดีครับ ยินดีต้อนรับสู่ Passive Health\n\nพิมพ์รหัสเตียง เช่น "${available}" เพื่อรับการแจ้งเตือนฉุกเฉินและเรียกดู AI สรุปคุณภาพการนอนได้ทันทีครับ`,
           quickReply: {
             items: [
               {
@@ -3988,7 +3988,7 @@ function simulatorPageHtml(broker, cfg, alertKey) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>กล่องจำลองเสมือน (ESP32-C6) — bed-02 | Quiet Health</title>
+  <title>กล่องจำลองเสมือน (ESP32-C6) — bed-02 | Passive Health</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">

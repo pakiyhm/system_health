@@ -1,4 +1,4 @@
-# Quiet Health on Cloudflare
+# Passive Health on Cloudflare
 
 Worker stores LINE Login users in D1 and sends Alert pushes. No OA broadcast.
 

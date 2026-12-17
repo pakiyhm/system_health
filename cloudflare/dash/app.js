@@ -1583,7 +1583,7 @@ async function testLineAlert() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         bed_id: selectedId,
-        reason: "ทดสอบการส่งสัญญาณแจ้งเตือนจากระบบ Quiet Health (ระบบทำงานปกติ)",
+        reason: "ทดสอบการส่งสัญญาณแจ้งเตือนจากระบบ Passive Health (ระบบทำงานปกติ)",
         hr: 75,
         br: 16,
         temp: 36.6

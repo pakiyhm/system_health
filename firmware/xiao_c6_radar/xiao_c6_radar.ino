@@ -1,5 +1,5 @@
 // =====================================================================
-// Quiet Health — Bedside Pure Raw Telemetry Firmware v2.0
+// Passive Health — Bedside Pure Raw Telemetry Firmware v2.0
 // Architecture: Sensor = Pure Raw Data Reporter | Cloudflare = Brain
 //
 // Board:   Seeed Studio XIAO ESP32-C6 (2.4GHz WiFi, onboard antenna)
@@ -399,7 +399,7 @@ void setup() {
 
   connectWifi(true);
   connectMqtt();
-  Serial.println("Quiet Health v2.0 — Pure Raw Telemetry Reporter Ready");
+  Serial.println("Passive Health v2.0 — Pure Raw Telemetry Reporter Ready");
 }
 
 void loop() {

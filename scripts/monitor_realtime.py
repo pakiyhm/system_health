@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Quiet Health v2.0 — Full Real-time Telemetry Monitor (All 15 fields + Raw JSON)
+Passive Health v2.0 — Full Real-time Telemetry Monitor (All 15 fields + Raw JSON)
 Usage:
   python3 scripts/monitor_realtime.py            # default: bed-01
   python3 scripts/monitor_realtime.py bed-02     # monitor simulator bed-02
@@ -18,7 +18,7 @@ def fetch_live(bed_id: str):
     url = f"{API_BASE}/api/bed/live?bed_id={bed_id}&_t={int(time.time() * 1000)}"
     req = urllib.request.Request(
         url,
-        headers={"user-agent": "QuietHealth-Monitor/2.0", "cache-control": "no-cache"},
+        headers={"user-agent": "PassiveHealth-Monitor/2.0", "cache-control": "no-cache"},
     )
     with urllib.request.urlopen(req, timeout=8) as r:
         return json.loads(r.read().decode("utf-8"))
@@ -36,7 +36,7 @@ def main():
     bed_id = args[0] if len(args) >= 1 else "bed-01"
     interval = float(args[1]) if len(args) >= 2 else 1.0
 
-    print(f"📡 Quiet Health Full Telemetry Monitor | เตียง: {bed_id} | ทุก {interval}s (กด Ctrl+C เพื่อหยุด)")
+    print(f"📡 Passive Health Full Telemetry Monitor | เตียง: {bed_id} | ทุก {interval}s (กด Ctrl+C เพื่อหยุด)")
     print("=" * 115)
 
     last_status = None

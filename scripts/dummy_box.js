@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Quiet Health - Bed Sensor Simulator (Dummy Box)
+ * Passive Health - Bed Sensor Simulator (Dummy Box)
  * Simulates an ESP32 C6 Radar + MLX90640 thermal sensor box.
  * 
  * Usage:
@@ -27,7 +27,7 @@ const MQTT_USER = "bed_1";
 const MQTT_PASS = "12345678";
 
 console.log("==========================================");
-console.log(`🤖 Quiet Health - Bed Sensor Simulator`);
+console.log(`🤖 Passive Health - Bed Sensor Simulator`);
 console.log(`📦 Simulating Bed: [${BED_ID}]`);
 console.log(`🌐 MQTT Broker: ${MQTT_HOST}`);
 console.log("==========================================");
