@@ -53,6 +53,9 @@ export default {
       if (request.method === "GET" && url.pathname === "/api/bed/ai-summary") {
         return handleGetAiSummary(request, env, url);
       }
+      if (request.method === "GET" && url.pathname === "/api/line/bot-info") {
+        return handleGetLineBotInfo(env);
+      }
       if (request.method === "POST" && url.pathname === "/api/sim/seed") {
         return handleSimSeed(request, env);
       }
@@ -600,6 +603,39 @@ async function handleResetBedFsm(request, env) {
        state = 'NORMAL', abnormal_count = 0, entered_ms = 0, last_reasons = '', updated_at = excluded.updated_at`
   ).bind(bedId, Date.now()).run();
   return json({ ok: true, bed_id: bedId, state: "NORMAL" });
+}
+
+let lineBotInfoCache = { ts: 0, data: null };
+
+async function handleGetLineBotInfo(env) {
+  const now = Date.now();
+  if (lineBotInfoCache.data && now - lineBotInfoCache.ts < 10 * 60 * 1000) {
+    return json(lineBotInfoCache.data, 200);
+  }
+  const token = (env.LINE_CHANNEL_ACCESS_TOKEN || "").trim();
+  if (!token) {
+    return json({ ok: false, error: "LINE_CHANNEL_ACCESS_TOKEN not configured" }, 200);
+  }
+  try {
+    const res = await fetch("https://api.line.me/v2/bot/info", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return json({ ok: false, status: res.status, error: d.message || "LINE API error" }, 200);
+    }
+    const basicId = d.basicId || "";
+    const out = {
+      ok: true,
+      displayName: d.displayName || "Passive Health",
+      basicId,
+      addUrl: basicId ? `https://line.me/R/ti/p/${encodeURIComponent(basicId)}` : "",
+    };
+    lineBotInfoCache = { ts: now, data: out };
+    return json(out, 200);
+  } catch (e) {
+    return json({ ok: false, error: String(e) }, 200);
+  }
 }
 
 async function handleGetVitalsHistory(request, env, url) {

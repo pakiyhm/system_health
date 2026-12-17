@@ -2018,12 +2018,35 @@ function exportAdminCsv() {
   URL.revokeObjectURL(url);
 }
 
+async function loadLineBotInfo() {
+  try {
+    const res = await fetch("/api/line/bot-info", { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) return;
+    const name = data.displayName || "Passive Health";
+    const idHtml = data.basicId
+      ? (data.addUrl
+        ? `(<a href="${escapeText(data.addUrl)}" target="_blank" rel="noopener">${escapeText(data.basicId)}</a>)`
+        : `(${escapeText(data.basicId)})`)
+      : "";
+    document.querySelectorAll(".line-oa-name").forEach((el) => {
+      el.textContent = name;
+    });
+    document.querySelectorAll(".line-oa-id").forEach((el) => {
+      el.innerHTML = idHtml;
+    });
+  } catch (e) {
+    console.warn("loadLineBotInfo err:", e);
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   addModal = new bootstrap.Modal(document.getElementById("addDeviceModal"));
   calModal = new bootstrap.Modal(document.getElementById("calibrateModal"));
   const qrEl = document.getElementById("bedQrModal");
   if (qrEl) qrModal = new bootstrap.Modal(qrEl);
   loadBoards();
+  loadLineBotInfo();
   setInterval(() => {
     for (const id of devices.keys()) {
       paintCard(id);
